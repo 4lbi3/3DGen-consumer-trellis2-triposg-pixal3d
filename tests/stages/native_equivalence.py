@@ -59,7 +59,7 @@ def main():
     ap.add_argument("--check-override", action="store_true", help="also test switching the native texture cut-out")
     a = ap.parse_args()
     from PIL import Image
-    from engine import Engine
+    from engine import Engine, crop_cutout
     from stages.artifacts import Job, read_meta
     from stages.registry import REGISTRY, Runtime, ShapeParams, TextureParams, discover
     out = Path(a.out)
@@ -77,13 +77,13 @@ def main():
     params = TextureParams(seed=a.seed, texture_size=a.texture_size, faces=a.faces)
     tex = job.run_texture("trellis2", params, shape=shape, background=bg)
     staged = tex / "model.glb"
-    same_processed = engine.pipe.preprocess_image(Image.open(bg / "rgba.png")).tobytes() == \
+    same_processed = crop_cutout(engine.pipe, Image.open(bg / "rgba.png")).tobytes() == \
         engine.pipe.preprocess_image(Image.open(a.image)).tobytes()
     result = {"pipeline": a.pipeline, "normal": sha(normal), "staged": sha(staged),
               "processed_image_identical": same_processed,
               "normal_device_peak_gib": max(r.get("device_peak_gib", 0) for r in rep["stages"]),
               "staged_device_peak_gib": max(read_meta(m).get("device_peak_gib", 0) for m in (bg, shape, tex))}
-    result["pass"] = result["normal"] == result["staged"]
+    result["pass"] = same_processed and result["normal"] == result["staged"]
     if a.check_override:
         result["override"] = check_override(job, engine.pipe, shape, params, staged)
         result["pass"] &= all(result["override"].values())

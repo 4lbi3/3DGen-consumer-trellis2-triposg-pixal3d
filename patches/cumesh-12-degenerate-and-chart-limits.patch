@@ -1,0 +1,71 @@
+diff --git a/cumesh/bvh.py b/cumesh/bvh.py
+--- a/cumesh/bvh.py
++++ b/cumesh/bvh.py
+@@ -33,11 +33,18 @@
+     w = np.where(ok, (d00 * d21 - d01 * d20) / safe, 0.0)
+     u = 1.0 - v - w
+     uvw = np.stack([u, v, w], axis=1)
+-    # degenerate triangle: all weight on the vertex closest to the point
++    # A collinear triangle spans its longest edge, including the interior of that segment.
+     if not ok.all():
+-        bad = ~ok
+-        dist = np.stack([np.linalg.norm(points[bad] - p[bad], axis=1) for p in (a, b, c)], axis=1)
+-        uvw[bad] = np.eye(3)[dist.argmin(axis=1)]
++        corners = np.stack([a[~ok], b[~ok], c[~ok]], axis=1)
++        edges = np.roll(corners, -1, axis=1) - corners
++        lengths = np.einsum("ijk,ijk->ij", edges, edges)
++        i = lengths.argmax(axis=1)
++        rows = np.arange(len(i))
++        length = lengths[rows, i]
++        delta = points[~ok] - corners[rows, i]
++        dot = np.einsum("ij,ij->i", delta, edges[rows, i])
++        t = np.clip(dot / np.where(length > 0, length, 1.0), 0, 1)[:, None]
++        uvw[~ok] = np.eye(3)[i] * (1 - t) + np.eye(3)[(i + 1) % 3] * t
+     return uvw
+
+
+diff --git a/cumesh/cumesh.py b/cumesh/cumesh.py
+--- a/cumesh/cumesh.py
++++ b/cumesh/cumesh.py
+@@ -6,20 +6,28 @@
+ from . import _C
+
+
+-def _split_faces(vertices: torch.Tensor, faces: torch.Tensor, max_faces: int, iterations: int = 10) -> List[torch.Tensor]:
+-    """Splits a face set into ceil(F / max_faces) spatially compact parts (k-means on face centroids,
+-    deterministic). Returns the faces of each non-empty part, with the original vertex indices."""
+-    k = math.ceil(faces.shape[0] / max_faces)
++def _split_faces(vertices: torch.Tensor, faces: torch.Tensor, max_faces: int) -> List[torch.Tensor]:
++    """Split along the widest centroid axis, including when every centroid coincides."""
++    if max_faces < 1:
++        raise ValueError("max_faces must be positive")
+     centroids = vertices[faces.long()].float().mean(dim=1)
+-    generator = torch.Generator().manual_seed(0)
+-    centers = centroids[torch.randperm(centroids.shape[0], generator=generator)[:k]].clone()
+-    for _ in range(iterations):
+-        labels = torch.cdist(centroids, centers).argmin(dim=1)
+-        sums = torch.zeros_like(centers).index_add_(0, labels, centroids)
+-        counts = torch.bincount(labels, minlength=k).unsqueeze(1)
+-        centers = torch.where(counts > 0, sums / counts.clamp(min=1), centers)
+-    labels = torch.cdist(centroids, centers).argmin(dim=1)
+-    return [faces[labels == j] for j in range(k) if (labels == j).any()]
++    parts = []
++
++    def split(ids):
++        if len(ids) <= max_faces:
++            if len(ids):
++                parts.append(faces[ids])
++            return
++        xyz = centroids[ids]
++        axis = int((xyz.amax(0) - xyz.amin(0)).argmax())
++        ordered = ids[xyz[:, axis].argsort(stable=True)]
++        groups = math.ceil(len(ids) / max_faces)
++        mid = len(ids) * (groups // 2) // groups
++        split(ordered[:mid])
++        split(ordered[mid:])
++
++    split(torch.arange(len(faces), device=faces.device))
++    return parts
+
+
+ class CuMesh:

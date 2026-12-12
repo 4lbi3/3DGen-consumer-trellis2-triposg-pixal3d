@@ -321,14 +321,37 @@ def _():
         assert ready_state() == CLEAN
 
 
+@case("repair a shared cache entry or an external link without changing the source")
+def _():
+    for external in (True, False):
+        reset()
+        put_file(CONFIG, "pipeline.json", b"{")
+        link = CONFIG.path("pipeline.json")
+        source = link.resolve()
+        if external:
+            source = mw.hub_cache().parent / "owned-by-user"
+            source.write_bytes(b"personal")
+            link.unlink()
+            link.symlink_to(source)
+        other = CONFIG._folder() / "snapshots" / "other" / "pipeline.json"
+        other.parent.mkdir(parents=True)
+        other.symlink_to(source)
+        data = other.read_bytes()
+        inode = source.stat().st_ino
+        assert not engine.available_pipelines()
+        kind, sent = fetch([CONFIG])
+        assert kind is None and sent and ready_state() == CLEAN
+        assert other.read_bytes() == data and source.stat().st_ino == inode
+
+
 @case("read-only cache: startup and planning never try to delete a damaged manifest")
 def _():
     reset()
     put_file(CONFIG, "pipeline.json", b"{")
-    with patch.object(mw, "discard", side_effect=PermissionError("read only")) as discard:
+    with patch.object(mw.tempfile, "TemporaryDirectory", side_effect=PermissionError("read only")) as repair:
         assert not engine.available_pipelines() and not start_app()
         assert mw.missing(mw.pipeline_keys("512")) == [CONFIG]
-        discard.assert_not_called()
+        repair.assert_not_called()
         try:
             CONFIG.fetch(lambda *a: None)
             raise AssertionError("an explicit repair should report a read-only cache")

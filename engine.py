@@ -30,6 +30,8 @@ import os
 import sys
 import time
 import traceback
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
@@ -280,15 +282,15 @@ def has_own_alpha(image):
 def check_cutout(rgba, removed=None):
     """Raise InputImageError where the TRELLIS.2 crop of `rgba` would fail or come out empty. `rgba` is the cut-out
     the crop sees (stages.trellis2.cutout's output); removed: its alpha comes from background removal (True), from
-    the uploaded file (False), or either (None: a staged cut-out). A fully opaque or non-RGBA image passes:
-    preprocess_image runs background removal on it. Three outcomes for a cut-out:
+    the uploaded file (False), or either (None: a staged cut-out). Check the final mask even when all pixels
+    became opaque during resizing or removal. Three outcomes for a cut-out:
     - fully transparent (alpha 0 everywhere): refused, there is nothing to reconstruct;
     - a visible subject with no pixel above 80% opacity (alpha <= 204): refused, the crop would keep nothing
       (premultiplied by such an alpha the subject would also come out dimmed);
     - a subject whose opaque box is under MIN_SUBJECT_PX pixels on its longest side (one pixel, a speck): refused.
     Any other cut-out passes unchanged: the crop is the one it always was."""
     import numpy as np
-    if not has_own_alpha(rgba):
+    if not isinstance(rgba, Image.Image) or rgba.mode != "RGBA":
         return
     alpha = np.asarray(rgba.getchannel("A"))
     top = int(alpha.max())
@@ -319,19 +321,28 @@ def check_cutout(rgba, removed=None):
             "object.")
 
 
+def crop_cutout(pipe, rgba, margin=1.0, removed=None):
+    """Crop the selected mask exactly once. A resized mask can have lost its last transparent pixel."""
+    from stages.trellis2 import resize_input
+    if not isinstance(rgba, Image.Image) or rgba.mode != "RGBA":
+        return pipe.preprocess_image(rgba)
+    rgba = resize_input(rgba)
+    check_cutout(rgba, removed=removed)
+    if has_own_alpha(rgba):
+        return pipe.preprocess_image(rgba)
+    # The upstream function would run the remover again. Its bounding box here is the full image.
+    x, y = rgba.width - 1, rgba.height - 1
+    half = int(max(x, y) * margin) // 2
+    return rgba.convert("RGB").crop((x / 2 - half, y / 2 - half, x / 2 + half, y / 2 + half))
+
+
 def preprocess_checked(pipe, image):
-    """pipe.preprocess_image(image) with the input checked before the crop. The same calls as the staged mode: the
-    cut-out (stages.trellis2.cutout, the first half of preprocess_image), check_cutout, then preprocess_image of
-    the cut-out, which crops it as before (already RGBA with alpha and at most 1024 px, it is not removed or resized
-    again). Raises InputImageError for an input the crop cannot use. Anything but a PIL image (the fake pipelines
-    of the CPU tests take arrays) goes to preprocess_image unchanged."""
+    """Decide whether to remove the background on the original input, validate the actual crop mask."""
     from stages.trellis2 import cutout
     if not isinstance(image, Image.Image):
         return pipe.preprocess_image(image)
     removed = not has_own_alpha(image)
-    rgba = cutout(pipe, image)
-    check_cutout(rgba, removed=removed)
-    return pipe.preprocess_image(rgba)
+    return crop_cutout(pipe, cutout(pipe, image), removed=removed)
 
 
 def chunked_layer_norm(module, x, original, max_elements=8 * 1024 * 1024):
@@ -596,6 +607,39 @@ def build_config(pipelines, low_vram, session, rembg):
     return snap[MAIN_REPO], path
 
 
+_loader_lock = threading.RLock()
+
+
+@contextmanager
+def pipeline_loader(stream):
+    """Scope the upstream loader override to this pipeline construction, including failures."""
+    with _loader_lock:
+        if not stream:
+            yield
+            return
+        import streaming_models
+        import trellis2.models as models
+        original = models.from_pretrained
+        owner = threading.get_ident()
+
+        def load(path, **kwargs):
+            if threading.get_ident() != owner:
+                return original(path, **kwargs)
+            if kwargs or not os.path.exists(f"{path}.json"):
+                module = original(path, **kwargs)
+                streaming_models.StreamedModule(module, f"{path}.safetensors", os.path.basename(path))
+            else:
+                module = streaming_models.construct_streamed(path, models, original)
+            release_memory()
+            return module
+
+        models.from_pretrained = load
+        try:
+            yield
+        finally:
+            models.from_pretrained = original
+
+
 class Engine:
     def __init__(self, pipelines=("512",), stream=True, profile="low-vram", rembg="birefnet",
                  rembg_dtype="fp16", chunk_norm=True, session=None, verbose=True):
@@ -626,27 +670,10 @@ class Engine:
         _, cfg_path = build_config(self.pipelines, profile == "low-vram", self.session, rembg)
         self.timer = Timer(verbose)
 
-        if stream:
-            import streaming_models
-            import trellis2.models as trellis_models
-            self._streaming = streaming_models
-            orig = getattr(trellis_models, "_orig_from_pretrained", trellis_models.from_pretrained)
-            trellis_models._orig_from_pretrained = orig
-
-            def _streamed_from_pretrained(path, **kwargs):
-                # build without random init and without weights in RAM; weights come from the file on use
-                if kwargs or not os.path.exists(f"{path}.json"):
-                    module = orig(path, **kwargs)
-                    streaming_models.StreamedModule(module, f"{path}.safetensors", os.path.basename(path))
-                else:
-                    module = streaming_models.construct_streamed(path, trellis_models, orig)
-                release_memory()
-                return module
-            trellis_models.from_pretrained = _streamed_from_pretrained
-
         with self.timer("load"):
             root, cfg_name = pipeline_location(cfg_path)
-            pipe = Trellis2ImageTo3DPipeline.from_pretrained(root, config_file=cfg_name)
+            with pipeline_loader(stream):
+                pipe = Trellis2ImageTo3DPipeline.from_pretrained(root, config_file=cfg_name)
             for m in list(pipe.models.values()) + [pipe.image_cond_model.model, pipe.rembg_model.model]:
                 if m is not None:
                     m.requires_grad_(False)
@@ -654,6 +681,8 @@ class Engine:
                 # BiRefNet in fp16: equivalent masks (IoU 0.988 vs RMBG-2.0, same as fp32), 4x faster
                 pipe.rembg_model.model.half()
             if stream:
+                import streaming_models
+                self._streaming = streaming_models
                 cfg_args = json.loads(cfg_path.read_text())["args"]
                 for wrapper, key in ((pipe.image_cond_model, "image_cond_model"),
                                      (pipe.rembg_model, "rembg_model")):

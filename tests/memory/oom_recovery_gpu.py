@@ -15,10 +15,10 @@ One engine (weight streaming, the normal mode's settings), in one process:
        export    o_voxel's to_glb fails on entry (the decoded mesh alive);
      memory is recorded while the exception is still held (as the web UI holds it while formatting the error)
      and after it is dropped; with every streamed model's state (loaded_on, tensors left off "meta");
-  4. job B (seed 42) succeeds: its GLB must be R's (same process, same inputs).
+     immediately run a control job (seed 42) and compare its GLB and live allocation to R.
 The tree imported is this file's checkout (engine.py, shims/); TRELLIS.2 comes from the environment.
 Writes OUT_DIR/result.json and the GLBs. Exit status 0 when, after every recovery, no streamed tensor is left on
-the GPU and B's GLB equals R's."""
+the GPU, live allocations do not exceed the post-reference level and every control GLB equals R's."""
 import argparse
 import functools
 import hashlib
@@ -72,7 +72,7 @@ def snapshot(eng, label):
     torch.cuda.synchronize()
     free, total = torch.cuda.mem_get_info()
     st = streamed(eng)
-    row = {"label": label,
+    row = {"label": label, "allocated_bytes": torch.cuda.memory_allocated(),
            "allocated_gib": round(torch.cuda.memory_allocated() / GIB, 3),
            "reserved_gib": round(torch.cuda.memory_reserved() / GIB, 3),
            "device_used_gib": round((total - free) / GIB, 3),
@@ -89,6 +89,12 @@ class Fault:
     def __init__(self, eng, kind):
         import streaming_models
         self.undo = []
+        self.injected = None
+
+        def inject(message):
+            self.injected = torch.OutOfMemoryError("injected: " + message)
+            return self.injected
+
         pipe = eng.pipe
         flow_key = next(k for k in ("shape_slat_flow_model_512", "shape_slat_flow_model_1024") if k in pipe.models)
         if kind == "load":
@@ -114,7 +120,7 @@ class Fault:
                     if os.path.basename(self.path) == target:
                         reads.append(key)
                         if len(reads) == 2:
-                            raise torch.OutOfMemoryError(f"injected: reading {key} of {target}")
+                            raise inject(f"reading {key} of {target}")
                     return self.f.get_tensor(key)
             streaming_models.safe_open = FailingOpen
             self.undo.append(lambda: setattr(streaming_models, "safe_open", real))
@@ -126,7 +132,7 @@ class Fault:
             def forward(*a, **k):
                 calls.append(1)
                 if len(calls) == (3 if kind == "sampling" else 1):
-                    raise torch.OutOfMemoryError(f"injected: {kind} call {len(calls)}")
+                    raise inject(f"{kind} call {len(calls)}")
                 return orig(*a, **k)
             model.forward = forward
             self.undo.append(lambda: model.__dict__.pop("forward", None))
@@ -150,7 +156,7 @@ class Fault:
                 try:
                     fail()
                 except torch.OutOfMemoryError as cause:
-                    raise torch.OutOfMemoryError("injected: texture decode") from cause
+                    raise inject("texture decode") from cause
 
             pipe.decode_shape_slat = remember_shape
             decoder.forward = forward
@@ -162,7 +168,7 @@ class Fault:
 
             @functools.wraps(orig)          # the engine reads to_glb's signature for its options
             def to_glb(*a, **k):
-                raise torch.OutOfMemoryError("injected: export")
+                raise inject("export")
             o_voxel.postprocess.to_glb = to_glb
             self.undo.append(lambda: setattr(o_voxel.postprocess, "to_glb", orig))
         else:
@@ -198,6 +204,9 @@ def main():
     ap.add_argument("--faults", default="load,sampling,decode,texture,export")
     ap.add_argument("--steps", type=int, default=12)
     args = ap.parse_args()
+    faults = args.faults.split(",")
+    if len(set(faults)) != len(faults) or not set(faults) <= {"load", "sampling", "decode", "texture", "export"}:
+        ap.error("specify one or more distinct fault names")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     import engine
@@ -227,7 +236,8 @@ def main():
     result["rows"].append(snapshot(eng, "after job R"))
     save()
     ok = True
-    for kind in [k for k in args.faults.split(",") if k]:
+    baseline = result["rows"][-1]["allocated_bytes"]
+    for kind in faults:
         fault = Fault(eng, kind)
         t = time.time()
         try:
@@ -237,10 +247,10 @@ def main():
             save()
             continue
         except torch.OutOfMemoryError as e:
-            if not str(e).startswith("injected:"):
+            if e is not fault.injected:
                 raise  # a real OOM cannot count as a successful injection
             held = snapshot(eng, f"{kind}: after the failure, exception held")
-            row = {"raised": True, "error": traceback.format_exception_only(e)[-1].strip(),
+            row = {"raised": True, "injected": kind, "error": traceback.format_exception_only(e)[-1].strip(),
                    "seconds": round(time.time() - t, 1)}
             result["faults"][kind] = row
             if kind == "texture":
@@ -249,6 +259,7 @@ def main():
                 ok &= row["parked"] and row["activation_freed"]
         finally:
             fault.remove()
+            fault.injected = None
         # The interpreter itself holds the exception until the except block ends.
         dropped = snapshot(eng, f"{kind}: after the failure, exception dropped")
         result["rows"] += [held, dropped]
@@ -258,13 +269,20 @@ def main():
             row["replay"] = replay_shape(eng, fault.shape)
             ok &= row["replay"]["ok"]
         save()
-    result["B"] = job("B", 42)
-    result["rows"].append(snapshot(eng, "after job B"))
-    result["B_equals_R"] = result["B"]["md5"] == result["R"]["md5"]
-    ok &= result["B_equals_R"]
+        control = job("B" if len(faults) == 1 else f"B_{kind}", 42)
+        after = snapshot(eng, f"after job B ({kind})")
+        result["rows"].append(after)
+        row["control"] = control
+        row["matches_reference"] = control["md5"] == result["R"]["md5"]
+        row["live_delta_bytes"] = [s["allocated_bytes"] - baseline for s in (held, dropped, after)]
+        row["memory_ok"] = max(row["live_delta_bytes"]) <= 0 and not after["streamed_left"]
+        ok &= row["matches_reference"] and row["memory_ok"]
+        result["B"] = control
+        save()
+    result["B_equals_R"] = all(r.get("matches_reference", False) for r in result["faults"].values())
     result["ok"] = bool(ok)
     save()
-    print(json.dumps({k: result[k] for k in ("R", "B", "B_equals_R", "ok")}, indent=1))
+    print(json.dumps({k: result.get(k) for k in ("R", "B", "B_equals_R", "ok")}, indent=1))
     return 0 if ok else 1
 
 

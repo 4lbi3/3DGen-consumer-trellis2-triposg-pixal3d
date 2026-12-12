@@ -8,7 +8,7 @@ TRELLIS_DECODE_TILE_VOXELS=budget and compares vertices, faces, subdivisions, te
 and features with the whole-object run (TRELLIS_DECODE_TILES=off). Exit code 1 if anything differs.
 The comparison is bitwise: every field present, same number and order of subdivision levels, same shape and dtype, same bytes
 (so +0 vs -0 differ). With --no-off and no --against nothing is compared: the verdict is "non confrontato" (console and JSON), never
-IDENTICAL, and the run only measures; --verify turns that case into an error before anything is loaded."""
+IDENTICAL. Verification requires a budget and recorded tiled work in both the shape and texture decoder."""
 import argparse, json, os, sys, time
 from pathlib import Path
 
@@ -164,7 +164,7 @@ def check_args(a):
         err.append(f"--against: {a.against} is not a file")
     if a.verify and not has_ref:
         err.append("--verify needs a reference: run the whole-object decode (drop --no-off) or give --against")
-    if a.verify and has_ref and not budgets and not (a.against and not a.no_off):
+    if a.verify and not budgets:
         err.append("--verify has nothing to compare: give --budgets")
     return err
 
@@ -226,10 +226,20 @@ def main():
             os.environ.pop("TRELLIS_DECODE_TILE_VOXELS", None)
         else:
             os.environ["TRELLIS_DECODE_TILE_VOXELS"] = str(int(float(b)))
+        if td is None:
+            ap.error("the tiled decoder is unavailable")
         td.STATS.clear()
         res, st = run(pipe, lat, f"tiles {b}")
         st["tiling"] = list(td.STATS)
         v, d = judge(res, ref, other)
+        ran = {row.get("decoder") for row in st["tiling"]
+               if row.get("tiles", 0) > 0 and row.get("kept_last_level", 0) > 0}
+        missing = sorted({"shape", "texture"} - ran)
+        if missing:
+            st["missing_tiled_decoders"] = missing
+            print(f"[tiles {b}] no tiled execution recorded for {missing}", flush=True)
+            if v == "identical":
+                v, d = NOT_COMPARED, None
         st["verdict"] = v
         st["diffs"] = d      # None, not {}, when nothing was compared
         report["runs"][b] = st

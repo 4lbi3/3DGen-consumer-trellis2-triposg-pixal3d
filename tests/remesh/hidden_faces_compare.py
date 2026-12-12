@@ -9,7 +9,7 @@ versions of _hidden_faces and, with --project > 0, _guarded_projection. Supply -
 use different projection sources or run --control for identical functions on both sides. Function hashes
 are printed at startup. Both runs have the same instrumentation, without occupancy-grid reductions.
 
-Compare 26 common orthographic views at 512 px, centered and scaled once by the joint bounding box.
+Compare 26 common orthographic views at 512 px, centered and scaled once by the reference bounding box.
 Both masks empty means IoU 1. Count new background inside the reference (except its one-pixel rim) and
 depth increases over two voxels where both surfaces are visible. Sample both directions for distances.
 The reverse distance includes intentionally removed hidden surfaces and is diagnostic.
@@ -226,8 +226,8 @@ def compare_glbs(before, after, device="cuda"):
     import nvdiffrast.torch as dr
     vb, fb = load_glb(before)
     va, fa = load_glb(after)
-    lo = np.minimum(vb.min(0), va.min(0))
-    hi = np.maximum(vb.max(0), va.max(0))
+    # Anchor both the view and voxel scale to the reference. Candidate outliers cannot shrink a hole.
+    lo, hi = vb.min(0), vb.max(0)
     extent = float(np.max(hi - lo))
     if not np.isfinite(extent) or extent <= 0:
         raise ValueError("invalid common bounding box")

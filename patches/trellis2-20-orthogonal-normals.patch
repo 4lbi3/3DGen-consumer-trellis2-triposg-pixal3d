@@ -1,0 +1,13 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -113,5 +113,8 @@
+         n = torch.nn.functional.normalize(n, dim=-1)
+         n = torch.nn.functional.normalize((n * uvw[b].unsqueeze(-1)).sum(dim=1), dim=-1)
+         n = torch.where(n.any(-1, keepdim=True), n, side[b])
+-        out[b] = torch.where((n * side[b]).sum(-1, keepdim=True) < 0, -n, n)
++        dot = (n * side[b]).sum(-1, keepdim=True)
++        # At exactly 90 degrees choose the positive dominant component (first axis wins ties).
++        dominant = n.gather(1, n.abs().argmax(dim=1, keepdim=True))
++        out[b] = torch.where(torch.where(dot == 0, dominant, dot) < 0, -n, n)
+     return out

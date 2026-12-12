@@ -176,6 +176,17 @@ def edge_check(bake):
     return ok
 
 
+def orthogonal_check(bake):
+    v = torch.tensor([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+    side = torch.tensor([[1., 0., 0.]])
+    for tri in ([0, 1, 2], [0, 2, 1]):
+        n = bake(v, torch.tensor([tri]), torch.tensor([0]), torch.ones(1, 3) / 3, side)
+        if not torch.equal(n, torch.tensor([[0., 0., 1.]])):
+            print("FAIL perpendicular reference", tri, n)
+            return False
+    return True
+
+
 def load(path):
     """The real postprocess.py. Its GPU extensions are replaced by placeholders: the normals only use PyTorch, and
     importing them would start the GPU runtime."""
@@ -201,7 +212,7 @@ def main():
         sys.exit("FAIL: this o_voxel.postprocess has no _surface_normals (patches/trellis2-19 not applied)")
     shapes = [("sphere", sphere, sphere_normals), ("box", box, box_normals)]
     print("bake:")
-    ok = all([check(*s, pp._surface_normals) for s in shapes] + [edge_check(pp._surface_normals)])
+    ok = all([check(*s, pp._surface_normals) for s in shapes] + [edge_check(pp._surface_normals), orthogonal_check(pp._surface_normals)])
     print("control (plain sum), must fail:")
     control = any([check(*s, plain_sum) for s in shapes] + [edge_check(plain_sum)])
     print("PASS" if ok and not control else "FAIL")

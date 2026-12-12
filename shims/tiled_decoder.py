@@ -105,10 +105,14 @@ def tile_start(decoder):
     TRELLIS_DECODE_TILE_FROM="level:block" (block "up" = the upsampling block) overrides it."""
     L = len(decoder.blocks)
     spec = os.environ.get("TRELLIS_DECODE_TILE_FROM", "")
-    if spec:
+    if spec and mode() != "off":
         lv, bl = spec.split(":")
         T = int(lv) if int(lv) >= 0 else L + int(lv)
+        if not 0 <= T < L - 1:
+            raise ValueError(f"TRELLIS_DECODE_TILE_FROM={spec}: expected a level with an upsampling block")
         j0 = len(decoder.blocks[T]) - 1 if bl == "up" else int(bl)
+        if not 0 <= j0 < len(decoder.blocks[T]):
+            raise ValueError(f"TRELLIS_DECODE_TILE_FROM={spec}: invalid block at level {T}")
         return T, j0
     T = L - 3
     return T, len(decoder.blocks[T]) - 1
@@ -289,7 +293,8 @@ def decode_tiles(decoder, hold, T, j0, guide_subs, subs_T, x_dtype, budget_vox):
     offsets = {i: _excl_cumsum((s > 0).sum(dim=-1)) for i, s in subs_given.items() if s is not None}
     records = []
     direct = None   # texture decoder: output written in place
-    stat = {"tiles": len(boxes), "tile_voxels": budget_vox, "usable_gib": round(usable_gib(), 2), "start": [T, j0], "level_T_voxels": int(hT.coords.shape[0]), "halo": R0,
+    stat = {"decoder": "shape" if pred else "texture",
+            "tiles": len(boxes), "tile_voxels": budget_vox, "usable_gib": round(usable_gib(), 2), "start": [T, j0], "level_T_voxels": int(hT.coords.shape[0]), "halo": R0,
             "processed_last_level": 0, "kept_last_level": 0, "max_tile_last_level": 0}
     _phase(stat, "whole_levels")
     with _NoSplitK(), _RowInvariantLinear():

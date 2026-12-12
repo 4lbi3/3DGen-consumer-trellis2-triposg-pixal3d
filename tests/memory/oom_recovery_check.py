@@ -609,7 +609,30 @@ def parked_mesh_checks():
               "successful texture restores vertices and faces exactly once")
 
 
+def loader_checks():
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+    import trellis2.models as models
+    def eager(path):
+        return "eager"
+    with patch.object(models, "from_pretrained", eager), patch.object(streaming_models, "StreamedModule") as wrap:
+        with engine.pipeline_loader(True):
+            models.from_pretrained("fixture")
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(models.from_pretrained, "other-thread").result()
+            assert wrap.call_count == 1
+        with engine.pipeline_loader(False):
+            assert models.from_pretrained is eager
+        try:
+            with engine.pipeline_loader(True):
+                raise ValueError("load failed")
+        except ValueError:
+            pass
+        check(models.from_pretrained is eager, "streaming loader scoped to its engine on success and failure")
+
+
 def main():
+    loader_checks()
     streamed_module_checks()
     with tempfile.TemporaryDirectory() as tmp:
         engine_checks(tmp)

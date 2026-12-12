@@ -37,11 +37,18 @@ def _barycentric(points, a, b, c):
     w = np.where(ok, (d00 * d21 - d01 * d20) / safe, 0.0)
     u = 1.0 - v - w
     uvw = np.stack([u, v, w], axis=1)
-    # degenerate triangle: all weight on the vertex closest to the point
+    # A collinear triangle spans its longest edge, including the interior of that segment.
     if not ok.all():
-        bad = ~ok
-        dist = np.stack([np.linalg.norm(points[bad] - p[bad], axis=1) for p in (a, b, c)], axis=1)
-        uvw[bad] = np.eye(3)[dist.argmin(axis=1)]
+        corners = np.stack([a[~ok], b[~ok], c[~ok]], axis=1)
+        edges = np.roll(corners, -1, axis=1) - corners
+        lengths = np.einsum("ijk,ijk->ij", edges, edges)
+        i = lengths.argmax(axis=1)
+        rows = np.arange(len(i))
+        length = lengths[rows, i]
+        delta = points[~ok] - corners[rows, i]
+        dot = np.einsum("ij,ij->i", delta, edges[rows, i])
+        t = np.clip(dot / np.where(length > 0, length, 1.0), 0, 1)[:, None]
+        uvw[~ok] = np.eye(3)[i] * (1 - t) + np.eye(3)[(i + 1) % 3] * t
     return uvw
 
 

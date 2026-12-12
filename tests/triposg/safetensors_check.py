@@ -111,4 +111,23 @@ assert T.weights_dir() == str(folder)
 (folder / "vae/diffusion_pytorch_model.safetensors").write_bytes(b"")
 assert T.weights_dir() is None
 print("local folder: truncated file -> unavailable:", why)
+# 5. Exercise the documented converter on real files. A bad last shard must not publish the earlier ones.
+import subprocess
+(folder / "README.md").write_text("fixture")
+for config in ("model_index.json", "image_encoder_dinov2/config.json", "transformer/config.json", "vae/config.json",
+               "feature_extractor_dinov2/preprocessor_config.json"):
+    (folder / config).parent.mkdir(exist_ok=True)
+    (folder / config).write_text("{}")
+vae = folder / "vae/diffusion_pytorch_model.safetensors"
+save_file({"decoder.w": torch.arange(1, 5, dtype=torch.float32)}, str(vae))
+data = vae.read_bytes()
+converted = tmp / "fp16"
+cmd = [sys.executable, str(Path(__file__).parent / "laptop/make_laptop_weights.py"), str(folder), str(converted), "--verify"]
+vae.write_bytes(data[:-8])
+bad = subprocess.run(cmd, capture_output=True, text=True)
+assert bad.returncode != 0 and "truncated" in bad.stderr and not converted.exists(), (bad.stdout, bad.stderr)
+vae.write_bytes(data)
+subprocess.run(cmd, check=True)
+result = load_file(str(converted / vae.relative_to(folder)))
+assert torch.equal(result["decoder.w"], torch.arange(1, 5, dtype=torch.float16))
 print("PASS")

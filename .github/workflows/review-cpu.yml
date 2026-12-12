@@ -39,13 +39,21 @@ jobs:
             python "$test" || rc=$?
             echo "* Original $test exited $rc" >> "$GITHUB_STEP_SUMMARY"
           done
+      - name: Apply the shipped Python changes at the pinned revisions
+        run: |
+          git clone -q https://github.com/JeffreyXiang/CuMesh.git "$RUNNER_TEMP/cumesh"
+          git -C "$RUNNER_TEMP/cumesh" checkout -q 12289e1062f0603f2f0d0771b02e1395d247f26f
+          for patch in "$PWD"/patches/cumesh-*.patch; do git -C "$RUNNER_TEMP/cumesh" apply "$patch"; done
+          for patch in "$PWD"/patches/trellis2-*.patch; do git -C "$RUNNER_TEMP/trellis" apply "$patch"; done
+          echo "PYTHONPATH=$PYTHONPATH:$RUNNER_TEMP/trellis/o-voxel:$RUNNER_TEMP/cumesh" >> "$GITHUB_ENV"
       - name: Require all updated fixtures and regression checks to pass
         run: |
           failed=0
           export PYTHONPATH="$PWD/shims:$PYTHONPATH"
           for test in tests/portability/check.py tests/stages/{texture_needs,job,history,export_device}_check.py \
                       tests/memory/oom_recovery_check.py tests/downloads/repair_check.py \
-                      tests/{remesh,tiling}/compare_check.py tests/reproject/core_check.py; do
+                      tests/{remesh,tiling}/compare_check.py tests/reproject/core_check.py \
+                      tests/{remesh/limits,normal_map/winding,preprocess/rgba_input,triposg/safetensors}_check.py; do
             rc=0
             python "$test" || rc=$?
             echo "* Candidate $test exited $rc" >> "$GITHUB_STEP_SUMMARY"

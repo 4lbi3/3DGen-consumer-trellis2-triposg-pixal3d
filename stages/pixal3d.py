@@ -138,7 +138,8 @@ class Pixal3DShape:
         sampler = {"steps": steps}
         with torch.no_grad():
             with ctx.stage("preprocess"):
-                image = pipe.preprocess_image(rgba)
+                from engine import crop_cutout
+                image = crop_cutout(pipe, rgba, margin=1.1)
             with ctx.stage("camera"):
                 fov = (camera or {}).get("camera_angle_x")
                 camera = pipe.estimate_camera(image, fov=fov)
@@ -202,7 +203,8 @@ class Pixal3DTexturer:
                 image = Image.fromarray(view["image"])
             else:
                 with ctx.stage("preprocess"):
-                    image = pipe.preprocess_image(new_cutout)
+                    from engine import crop_cutout
+                    image = crop_cutout(pipe, new_cutout, margin=1.1)
             slat = SparseTensor(feats=state["feats"].to(pipe.device), coords=state["coords"].to(pipe.device))
             if params.seed == state["seed"]:
                 torch.set_rng_state(state["rng_state"])

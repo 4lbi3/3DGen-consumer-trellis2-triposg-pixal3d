@@ -8,45 +8,60 @@ SRC_DIR: the snapshot of VAST-AI/TripoSG (fp32, 7.5 GB). DST_DIR gets (about 3.9
 Not copied: scheduler/ (our sampler hard-codes the schedule), .gitattributes, the VAE encoder and quant layers.
 The pipeline casts every weight to fp16 when it loads, so results are identical (--verify checks it tensor by tensor).
 """
-import json, os, shutil, struct, sys
+import argparse
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from stages.triposg.pipeline import read_safetensors
 
-def read_header(path):
-    with open(path, "rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
-        return json.loads(f.read(n)), 8 + n
-
-
-def tensors(path, keep=lambda k: True):
-    dt = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
-    h, base = read_header(path); h.pop("__metadata__", None)
-    with open(path, "rb") as f:
-        for k, info in sorted(h.items(), key=lambda kv: kv[1]["data_offsets"][0]):
-            if not keep(k):
-                continue
-            a, b = info["data_offsets"]; f.seek(base + a); buf = bytearray(b - a); f.readinto(buf)
-            yield k, torch.frombuffer(buf, dtype=dt[info["dtype"]]).reshape(info["shape"]).clone()
-
-
-src, dst = sys.argv[1], sys.argv[2]
-verify = "--verify" in sys.argv
-files = {"image_encoder_dinov2/model.safetensors": lambda k: True,
+FILES = {"image_encoder_dinov2/model.safetensors": lambda k: True,
          "transformer/diffusion_pytorch_model.safetensors": lambda k: True,
          "vae/diffusion_pytorch_model.safetensors": lambda k: k.startswith(("post_quant.", "decoder."))}
-for small in ("model_index.json", "README.md", "feature_extractor_dinov2/preprocessor_config.json",
-              "image_encoder_dinov2/config.json", "transformer/config.json", "vae/config.json"):
-    os.makedirs(os.path.dirname(os.path.join(dst, small)) or dst, exist_ok=True)
-    shutil.copy2(os.path.join(src, small), os.path.join(dst, small))
-for rel, keep in files.items():
-    sd = {k: t.to(torch.float16).contiguous() for k, t in tensors(os.path.join(src, rel), keep)}
-    save_file(sd, os.path.join(dst, rel), metadata={"format": "pt", "source": "VAST-AI/TripoSG@2c1c516d, cast to fp16"})
-    print(rel, len(sd), "tensors", round(os.path.getsize(os.path.join(dst, rel)) / 2**30, 2), "GiB", flush=True)
-    if verify:
-        again = dict(tensors(os.path.join(dst, rel)))
-        bad = [k for k in sd if not torch.equal(sd[k], again[k])]
-        ref = {k: t.to(torch.float16) for k, t in tensors(os.path.join(src, rel), keep)}
-        bad += [k for k in ref if not torch.equal(ref[k], again[k])]
-        print("  verify: identical to the fp32 weights cast to fp16:", not bad, bad[:3], flush=True)
-    del sd
+SMALL = ("model_index.json", "README.md", "feature_extractor_dinov2/preprocessor_config.json",
+         "image_encoder_dinov2/config.json", "transformer/config.json", "vae/config.json")
+
+
+def convert(src, dst, verify):
+    if src.resolve() == dst.resolve():
+        raise ValueError("Choose a destination different from the source snapshot")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+        stage = Path(tmp) / "converted"
+        for rel in SMALL:
+            (stage / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src / rel, stage / rel)
+        for rel, keep in FILES.items():
+            weights = read_safetensors(src / rel, "cpu", torch.float16, keep)
+            if not weights:
+                raise ValueError(f"{rel}: no usable tensors")
+            save_file(weights, str(stage / rel), metadata={"format": "pt", "source": "VAST-AI/TripoSG@2c1c516d, cast to fp16"})
+            if verify:
+                saved = load_file(str(stage / rel))
+                if saved.keys() != weights.keys() or any(saved[k].dtype != torch.float16 or
+                                                        not torch.equal(t, saved[k]) for k, t in weights.items()):
+                    raise ValueError(f"{rel}: fp16 verification failed")
+                del saved
+            print(rel, len(weights), "tensors", round((stage / rel).stat().st_size / 2**30, 2), "GiB", flush=True)
+            del weights
+        if not dst.exists():
+            stage.rename(dst)
+        else:
+            for rel in (*SMALL, *FILES):
+                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+                os.replace(stage / rel, dst / rel)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("src", type=Path)
+    parser.add_argument("dst", type=Path)
+    parser.add_argument("--verify", action="store_true")
+    args = parser.parse_args()
+    convert(args.src, args.dst, args.verify)

@@ -39,7 +39,9 @@ class Remover:
         pass
 
     def remove(self, image, ctx):
-        return Image.new("RGBA", (8, 8), Remover.colors.pop(0))
+        mask = Image.new("RGBA", (8, 8), Remover.colors.pop(0))
+        mask.putpixel((7, 7), (0, 0, 0, 0))
+        return mask
 
     def unload(self):
         pass

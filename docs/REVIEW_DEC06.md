@@ -1,5 +1,11 @@
 # December 6 review regressions
 
+## Follow-up to the second review
+
+See [follow-up evidence](REVIEW_DEC06_FOLLOWUP.md) for the stricter checks, five recovery runs and
+the additional comparison on a complex imported mesh. The original measurements below cover their
+listed fixtures only.
+
 ## CPU checks
 
 The [CPU workflow](../.github/workflows/review-cpu.yml) runs the three affected fixtures at
@@ -36,7 +42,8 @@ an already cached weight file.
   a synthetic blue cut-out. The sampler must receive the independently encoded replacement, the GLB
   must change, the recorded source must match and the saved shape state must remain byte-identical.
 * `tests/tiling/decode_check.py --verify` requires a completed, identical comparison. Hold latents,
-  weights, dtype, device, backend and initial state fixed. Fields, levels, tensor shapes, dtypes and
+  weights, dtype, device, backend and initial state fixed. Each verified budget must have non-empty
+  shape and texture tile traces. Fields, levels, tensor shapes, dtypes and
   bytes must agree. Save a reference in a separate invocation with `--save-ref`. Use `--no-off`
   without a reference only for measurement. Invalid references and conflicting options exit 2.
 * `tests/remesh/hidden_faces_compare.py --control` repeats the same functions on the same decoded
@@ -44,7 +51,7 @@ an already cached weight file.
   SHA-256 hashes diagnose changes. Geometry and export costs determine the verdict. The two
   projection sources must differ in a projection comparison. The script records their hashes and
   verifies that both hooks saw the requested factor and that the candidate stayed within bounds.
-* T1 uses 26 common views at 512 pixels, with minimum IoU 0.999. Matching empty views score 1.
+* T1 uses 26 common views at 512 pixels, scaled using the reference bounds, with minimum IoU 0.999. Matching empty views score 1.
   T2 counts depth increases above two voxels and lost reference coverage beyond a one-pixel rim.
   A fraction above 0.001 or an eight-connected cluster of at least nine pixels fails. T3 limits
   the 99th percentile from candidate to baseline to one voxel. The reverse measurement documents

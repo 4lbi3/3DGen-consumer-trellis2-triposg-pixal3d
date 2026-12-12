@@ -381,6 +381,8 @@ def _():
             (label, choices)
         print(f"    {label}: {st.reason}")
     for label, fake, env in (("CUDA build with a GPU", fake_torch(cuda="12.8", visible=True), {}),
+                             ("CUDA ignores HIP", fake_torch(cuda="12.8", visible=True), {"HIP_VISIBLE_DEVICES": "-1"}),
+                             ("CUDA ignores ROCR", fake_torch(cuda="12.8", visible=True), {"ROCR_VISIBLE_DEVICES": "-1"}),
                              ("ROCm build with a GPU", fake_torch(hip="6.4", visible=True), {}),
                              ("ROCm, HIP_VISIBLE_DEVICES=0,-1", fake_torch(hip="6.4", visible=True),
                               {"HIP_VISIBLE_DEVICES": "0,-1"})):

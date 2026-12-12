@@ -187,7 +187,9 @@ before running a saved post that used landmarks.
 
 Startup, the download plan and Staged use the same list of dependencies. They check the pinned
 `pipeline.json` hash and the sizes of the required files, including checkpoint JSONs, without modifying
-the cache. A partial 1024 download leaves a complete 512 pipeline usable. A request to expand the engine
+the cache. An explicit repair stages and verifies a fresh copy before replacing just the damaged
+snapshot entry. Other snapshots and external link targets remain intact.
+A partial 1024 download leaves a complete 512 pipeline usable. A request to expand the engine
 checks for missing files before releasing the resident models. See the [regression checks](docs/REVIEW_DEC06.md).
 
 The engine is loaded once with all complete pipeline types. With streaming, idle models take no RAM
@@ -336,7 +338,7 @@ registered here (its shape, then TRELLIS.2's texture).
 | `patches/trellis2-05`, `flexgemm-01` | C++20 on Linux (required by PyTorch 2.15), C++17 on Windows; MSVC fixes (`.template` in a generic lambda, no GCC-only `1e-6d` literals, explicit `int64_t` tensor sizes) | build |
 | `patches/cumesh-01` | HIP build; MSVC build (`thrust::tuple`); **CuMesh's bundled cubvh removed**, `cuBVH` on libigl (MPL-2.0) | that cubvh derives from instant-ngp (NVIDIA research-only license) |
 | `patches/cumesh-02` | free remeshing intermediates | memory peaks |
-| `patches/cumesh-03`, `trellis2-06` | split oversized UV clusters before xatlas (`max_chart_faces`) | export time (below) |
+| `patches/cumesh-03`, `cumesh-12`, `trellis2-06` | split oversized UV clusters before xatlas (`max_chart_faces`) | export time (below) |
 | `patches/trellis2-07` | tangent-space normal map of the full-resolution surface + glTF vertex tangents | low-poly output (below) |
 | `patches/trellis2-08` | drop the hidden inner surface built by remeshing before the final simplification | face budget (below) |
 | `patches/trellis2-18`, `shims/meshopt_simplify.py` | at or below 50k faces the final simplification is done by meshoptimizer (MIT, CPU) instead of CuMesh | fewer holes, sharper texture at low face counts (below) |
@@ -595,8 +597,9 @@ xatlas processes each cluster on a single thread, with a cost that grows faster 
 size: when the fast clustering leaves one very large cluster the whole export waits for it. It depends
 on the generated shape, not on the GPU: on one `1024_cascade` mesh (474k faces) a single cluster held
 191k faces and xatlas took 5–15 minutes, on both test machines. Clusters larger than
-`max_chart_faces` are now split into spatially compact parts (deterministic k-means on face
-centroids). On that mesh:
+`max_chart_faces` are split recursively along the widest axis of their face centroids. Each group
+respects the face limit even for coincident centroids. The timings below used the earlier k-means
+splitter on that mesh.
 
 | | xatlas time | output vertices (seams) | UV utilization | texel density CV |
 |---|---|---|---|---|

@@ -12,16 +12,20 @@ import hidden_faces_compare as compare
 
 
 def plane(hole):
-    axis = [-0.4, -0.008, 0.008, 0.4]
-    vertices = [(x, y, 0) for y in axis for x in axis]
+    axis = [-0.45, -0.009, 0.009, 0.45]
+    vertices = [(x, y, z) for z in (-0.0002, 0.0002) for y in axis for x in axis]
     faces = []
     for i in range(3):
         for j in range(3):
             if hole and i == j == 1:
                 continue
             k = 4 * i + j
-            faces.extend([(k, k + 1, k + 5), (k, k + 5, k + 4)])
-    cube = trimesh.creation.box(extents=[0.12] * 3).apply_translation([0.50, 0.32, 0.05])
+            for tri in ((k, k + 1, k + 5), (k, k + 5, k + 4)):
+                faces.extend([tri[::-1], tuple(q + 16 for q in tri)])
+    rim = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4]
+    for i, j in zip(rim, rim[1:] + rim[:1]):
+        faces.extend([(i, j, j + 16), (i, j + 16, i + 16)])
+    cube = trimesh.creation.box(extents=[0.045] * 3).apply_translation([0.48, 0.15, 0.26])
     return trimesh.util.concatenate([trimesh.Trimesh(vertices, faces, process=False), cube])
 
 
@@ -45,7 +49,14 @@ def check(directory):
         print("PASS identical", path.name)
     m = compare.compare_glbs(full, hole, device="cpu")
     print("opening", m)
+    assert (m["faces_before"], m["faces_after"]) == (72, 68)
+    assert (m["boundary_edges_before"], m["boundary_edges_after"]) == (0, 8)
     assert m["interior_lost_max"] >= 9 and not compare.geometry_checks(m)["T2_no_new_openings"]
+    from source_coverage import coverage
+    diagnostic = coverage(full, full, hole, device="cpu")
+    assert diagnostic["before"]["lost_total"] == 0
+    assert diagnostic["after"] == diagnostic["new_in_after"]
+    assert diagnostic["after"]["largest_lost_region"] == 36
     assert m["before_to_after_max_voxels"] > 1 and m["dist_max_voxels"] < 1
     empty = np.zeros((16, 16), bool)
     z = np.zeros_like(empty, float)

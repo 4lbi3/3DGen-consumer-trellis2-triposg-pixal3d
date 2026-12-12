@@ -342,7 +342,8 @@ def gpu_visible() -> tuple:
     backend = current_backend()
     if backend == "cpu":
         return False, CPU_ONLY
-    masks = {v: os.environ[v] for v in DEVICE_MASKS if v in os.environ}
+    relevant = DEVICE_MASKS if backend == "rocm" else ("CUDA_VISIBLE_DEVICES",)
+    masks = {v: os.environ[v] for v in relevant if v in os.environ}
     for name, value in masks.items():
         # a list that starts empty or with -1 hides every device; the ROCm runtime aborts the process on "-1"
         # instead of answering, so torch is not asked

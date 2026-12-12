@@ -59,19 +59,20 @@ def encoder_path():
     return str(Path(model_snapshot(MAIN_REPO)) / ENCODER)
 
 
-def cutout(pipe, image):
-    """The first half of Trellis2ImageTo3DPipeline.preprocess_image, with the same calls: an RGBA cut-out, longest
-    side <= 1024, not cropped. preprocess_image() of the result gives the normal mode's processed image."""
-    import numpy as np
+def resize_input(image):
     from PIL import Image
-    has_alpha = False
-    if image.mode == "RGBA":
-        alpha = np.array(image)[:, :, 3]
-        if not np.all(alpha == 255):
-            has_alpha = True
     scale = min(1, 1024 / max(image.size))
     if scale < 1:
-        image = image.resize((int(image.width * scale), int(image.height * scale)), Image.Resampling.LANCZOS)
+        size = tuple(max(1, int(n * scale)) for n in image.size)
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    return image
+
+
+def cutout(pipe, image):
+    """Make an uncropped RGBA cut-out. Transparency is a property of the original upload."""
+    from engine import has_own_alpha
+    has_alpha = has_own_alpha(image)
+    image = resize_input(image)
     if has_alpha:
         return image
     image = image.convert("RGB")
@@ -249,7 +250,8 @@ class Trellis2Shape:
         sampler = {"steps": steps}
         with torch.no_grad():
             with ctx.stage("preprocess"):
-                image = pipe.preprocess_image(rgba)
+                from engine import crop_cutout
+                image = crop_cutout(pipe, rgba)
             ctx.progress(0.05, "Sampling the shape")
             with ctx.stage("shape"):
                 slat, res, tex_cond = sample_shape(pipe, image, self.pipeline, params.seed, sampler)
@@ -319,7 +321,8 @@ class Trellis2NativeTexturer:
         with torch.no_grad():
             if changed:
                 with ctx.stage("preprocess"):
-                    image = pipe.preprocess_image(rgba)
+                    from engine import crop_cutout
+                    image = crop_cutout(pipe, rgba)
                 with ctx.stage("cond"):
                     # Match sample_shape even when the cascade reduced the geometry resolution.
                     cond = pipe.get_cond([image], 512 if pipeline == "512" else 1024)
@@ -439,7 +442,8 @@ class Trellis2MeshTexturer:
         back[:3, 3] = center
         with torch.no_grad():
             with ctx.stage("preprocess"):
-                image = pipe.preprocess_image(rgba)
+                from engine import crop_cutout
+                image = crop_cutout(pipe, rgba)
             torch.manual_seed(params.seed)
             with ctx.stage("cond"):
                 cond = pipe.get_cond([image], R)

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -67,17 +68,6 @@ def read_manifest(path):
     if hashlib.sha256(data).hexdigest() != MANIFEST_SHA256:
         raise ValueError(f"{path} does not match {TRELLIS}@{PINS[TRELLIS]}. Download pipeline.json again.")
     return json.loads(data)
-
-
-def discard(path):
-    """Remove a damaged file of the Hugging Face cache: the snapshot's entry and the blob it points to. Left in place, the
-    blob would be handed back by the next download as it is, with no request to the server."""
-    blob = os.path.realpath(path)
-    for p in (path, blob):
-        try:
-            os.remove(p)
-        except FileNotFoundError:
-            pass
 
 
 def _disk(path):
@@ -195,23 +185,34 @@ class Item:
             if self._valid(name, size, self.path(name)):
                 continue
             report("download", self, name)
-            for force in (False, True):
-                if os.path.lexists(self.path(name)):
-                    discard(self.path(name))
-                # force: a blob of the same name left elsewhere in the cache would be handed back again
-                path = hf_hub_download(self.repo, name, revision=self.revision, force_download=force)
-                if self._valid(name, size, path):
-                    break
-                got = _size(path)
-                discard(path)
-                if force:
-                    why = f"{got} bytes instead of {size}" if got != size else "wrong SHA-256"
-                    raise DownloadError("other", f"{name} arrived damaged ({why}) and was removed: try again")
-            if sha:
-                report("check", self, name)
-                if pixal3d_weights.sha256(path) != sha:
-                    discard(path)
-                    raise DownloadError("other", f"{name} arrived damaged (SHA-256) and was removed: try again")
+            target = self.path(name)
+            # Never follow a snapshot link for writing. Redirected parent directories cannot be repaired safely.
+            expected = hub_cache().resolve() / target.parent.relative_to(hub_cache())
+            if target.parent.resolve() != expected:
+                raise PermissionError(f"Redirected snapshot folder: {target.parent}")
+
+            def validate(path):
+                if not self._valid(name, size, path):
+                    return False
+                if sha:
+                    report("check", self, name)
+                    return pixal3d_weights.sha256(path) == sha
+                return True
+
+            if not os.path.lexists(target):
+                # Keep the Hub client's usual partial download and resume behavior.
+                path = hf_hub_download(self.repo, name, revision=self.revision)
+                if validate(path):
+                    continue
+                target.unlink(missing_ok=True)
+            # A damaged blob may be shared or owned outside the cache. Fetch in isolation,
+            # validate first, then atomically replace just this entry with a regular file.
+            with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+                fresh = Path(hf_hub_download(self.repo, name, revision=self.revision, cache_dir=tmp,
+                                             force_download=True)).resolve(strict=True)
+                if not fresh.is_relative_to(Path(tmp).resolve()) or not validate(fresh):
+                    raise DownloadError("other", f"{name} failed size or SHA-256 verification")
+                os.replace(fresh, target)
 
 
 @dataclass(frozen=True)

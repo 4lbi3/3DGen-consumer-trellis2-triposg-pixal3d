@@ -365,13 +365,17 @@ def render_base(dr, X, F, UVt, T_full, cam, W, H):
     return (r.clamp(0, 1).cpu().numpy() * 255).astype(np.uint8), rast
 
 
+def in_frame(pts, W, H):
+    return np.isfinite(pts).all(1) & (pts >= 0).all(1) & (pts < [W, H]).all(1)
+
+
 def unproject(X, F, rast, pts):
     """2-D pixel points -> 3-D points on the mesh (triangle id + barycentrics of the rasterizer)."""
     H, W = rast.shape[:2]
-    xi = np.clip(np.round(pts[:, 0] - 0.5).astype(int), 0, W - 1)
-    yi = np.clip(np.round(pts[:, 1] - 0.5).astype(int), 0, H - 1)
+    inside = in_frame(pts, W, H)
+    xi, yi = np.where(inside[:, None], pts, 0).astype(np.int64).T
     r = rast[torch.from_numpy(yi).to(X.device), torch.from_numpy(xi).to(X.device)]
-    ok = r[:, 3] > 0
+    ok = (r[:, 3] > 0) & torch.from_numpy(inside).to(X.device)
     t = F.long()[(r[:, 3].long() - 1).clamp(min=0)]
     u, v = r[:, 0:1], r[:, 1:2]
     return u * X[t[:, 0]] + v * X[t[:, 1]] + (1 - u - v) * X[t[:, 2]], ok.cpu().numpy()
@@ -393,6 +397,11 @@ def iod(L):
     return d if d > 1e-6 else None
 
 
+def photo_iod(L, W, H):
+    d = iod(L)
+    return d if d is not None and in_frame(L[list(EYES)], W, H).all() else None
+
+
 def refit_with_landmarks(dr, X, F, cam, rast, Lr, Lp, fg, W, H, log):
     """Lr: landmarks found on the render made with `cam` (rast its raster), Lp: on the photo, both indexed by
     MediaPipe id. The render's points that hit the mesh are lifted to 3-D and the camera is refit on them, paired
@@ -400,18 +409,14 @@ def refit_with_landmarks(dr, X, F, cam, rast, Lr, Lp, fg, W, H, log):
     -> (camera, median error, IoU, info); info["refit"] is "done", or "skipped" with the reason (the camera then
     unchanged, median error and IoU None)."""
     n = min(len(Lr), len(Lp))
-    ids = np.arange(n)
-    D = iod(Lp)
+    P3, ok = unproject(X, F, rast, Lr[:n])
+    ids = np.flatnonzero(ok & in_frame(Lp[:n], W, H))
+    D = photo_iod(Lp, W, H)
     reason = None
     if D is None:
         reason = f"an eye corner ({EYES[0]} or {EYES[1]}) is missing from the photo's landmarks"
-    else:
-        finite = np.isfinite(Lr[:n]).all(1) & np.isfinite(Lp[:n]).all(1)
-        P3, ok = unproject(X, F, rast, np.where(finite[:, None], Lr[:n], -1.0))
-        ok = ok & finite
-        ids = ids[ok]
-        if len(ids) < MIN_LANDMARK_HITS:
-            reason = f"{len(ids)} render landmarks on the mesh (< {MIN_LANDMARK_HITS})"
+    elif len(ids) < MIN_LANDMARK_HITS:
+        reason = f"{len(ids)} render landmarks on the mesh (< {MIN_LANDMARK_HITS})"
     info = dict(hits=int(len(ids)), iod_px=D)
     if reason is not None:
         log(f"landmarks: camera refit skipped: {reason}")
@@ -493,7 +498,8 @@ def tps_field(src, dst, W, H, dev, reg=1e-3, scale=0.25):
     sol = np.linalg.solve(A, b)
     w, aff = torch.from_numpy(sol[:n]).float().to(dev), torch.from_numpy(sol[n:]).float().to(dev)
     hw, hh = max(8, int(W * scale)), max(8, int(H * scale))
-    gx, gy = torch.meshgrid(torch.linspace(0, W, hw, device=dev), torch.linspace(0, H, hh, device=dev), indexing="xy")
+    gx, gy = torch.meshgrid(torch.linspace(0.5, W - 0.5, hw, device=dev),
+                            torch.linspace(0.5, H - 0.5, hh, device=dev), indexing="xy")
     ct = torch.from_numpy(c).float().to(dev)
     G = (torch.stack([gx, gy], -1).reshape(-1, 2) - ct) / sc
     St = torch.from_numpy(S).float().to(dev)
@@ -524,10 +530,15 @@ def texel_visibility(Pt, covered, cam, Zbuf, W, H):
     TH, TW = Pt.shape[:2]
     xs, ys, Zt = project(Pt.reshape(-1, 3), cam, W, H)
     xs, ys, Zt = xs.view(TH, TW), ys.view(TH, TW), Zt.view(TH, TW)
-    inimg = (Zt >= NEAR) & (xs >= 0) & (xs <= W - 1) & (ys >= 0) & (ys <= H - 1) & covered
-    xi = torch.where(inimg, xs, torch.zeros_like(xs)).round().long().clamp(0, W - 1)
-    yi = torch.where(inimg, ys, torch.zeros_like(ys)).round().long().clamp(0, H - 1)
-    return xs, ys, Zt, inimg & (Zt - Zbuf[yi, xi] < 0.01)
+    # Camera coordinates start at the outer edge. Pixel i covers [i, i+1) and has center i+0.5.
+    inimg = covered & torch.isfinite(Zt) & (Zt >= NEAR) & (xs >= 0) & (xs < W) & (ys >= 0) & (ys < H)
+    xs, ys = torch.where(inimg, xs, 0.), torch.where(inimg, ys, 0.)
+    return xs, ys, Zt, inimg & (Zt - Zbuf[ys.long(), xs.long()] < 0.01)
+
+
+def photo_grid(xs, ys, W, H):
+    """Match the rasterizer centers with grid_sample(align_corners=False)."""
+    return torch.stack([xs * (2 / W) - 1, ys * (2 / H) - 1], -1)[None]
 
 
 # ----------------------------------------------------------------------------- blend
@@ -539,6 +550,7 @@ def solve_poisson(T, P, c, valid_r, valid_d, covered, alpha, beta, iters, log):
     the blend when that residual is already at rounding level, and stops early if the curvature or the preconditioned
     residual reaches zero (no 0/0). The result is always finite: P only counts where c > 0 (texels the photo does not
     see may project to inf/NaN), and a non-finite iterate falls back to the blend."""
+    c = torch.where(torch.isfinite(c), c, 0.).clamp(0, 1)
     P = torch.where((c > 0)[..., None] & torch.isfinite(P), P, T)   # same system: P enters only with weight c
     a = (alpha * (1 - c) ** 2 + 1e-3) * covered + (~covered.bool()).float() * 1e3
     b = beta * c
@@ -681,17 +693,19 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
                 if info["refit"] != "done":
                     break                           # camera unchanged; the residual below still decides the warp
                 iou = iou_l
-            D = iod(Lp)
+            D = photo_iod(Lp, W, H)
             if Lr is not None and D is None:
                 log("landmarks: an eye corner is missing from the photo's landmarks: no residual, no face warp")
                 report["landmarks"]["ignored"] = True
             elif Lr is not None:
-                rimg, _ = render_base(dr, X, F, UVt, T_full, cam, W, H)
+                rimg, final_rast = render_base(dr, X, F, UVt, T_full, cam, W, H)
                 Image.fromarray(rimg).save(workdir / "lm_render_final.png")
                 (Lr,) = detect_landmarks([workdir / "lm_render_final.png"], workdir)
                 if Lr is not None:
                     n = min(len(Lr), len(Lp))          # the same ids on both sides, finite points only
-                    keep = np.isfinite(Lr[:n]).all(1) & np.isfinite(Lp[:n]).all(1)
+                    _, hit_mesh = unproject(X, F, final_rast, Lr[:n])
+                    keep = hit_mesh & in_frame(Lp[:n], W, H)
+                    report["landmarks"]["final_hits"] = int(keep.sum())
                     Lr_k, Lp_k = Lr[:n][keep], Lp[:n][keep]
                     res = np.linalg.norm(Lr_k - Lp_k, axis=1) / D
                 if Lr is not None and len(res) >= MIN_LANDMARK_HITS:
@@ -705,7 +719,7 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
                         log(f"landmarks: residual {np.median(res):.3f} IOD > {o.lm_max}: landmarks ignored")
                         report["landmarks"]["ignored"] = True
                 else:
-                    why = "no face in the final render" if Lr is None else f"{len(res)} finite landmark pairs"
+                    why = "no face in the final render" if Lr is None else f"{len(res)} usable landmark pairs"
                     log(f"landmarks: {why}: no residual, no face warp")
                     report["landmarks"].update(ignored=True, final=why)
             if lm_disp is None:
@@ -749,7 +763,7 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
     ok_disc = 1 - Fn.max_pool2d((span[0, 0] > o.disc).float()[None, None], 5, 1, 2)[0, 0]
     dist = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 5)
     aw = torch.from_numpy(np.clip(dist / (o.erode * max(W, H) + 2), 0, 1).astype(np.float32)).to(dev)
-    gridc = torch.stack([xs / (W - 1) * 2 - 1, ys / (H - 1) * 2 - 1], -1)[None]
+    gridc = photo_grid(xs, ys, W, H)
     grid = gridc
     im_t = torch.from_numpy(img).to(dev).float().permute(2, 0, 1)[None] / 255
     fbw_img = None
@@ -774,24 +788,28 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
         gx, gy = np.meshgrid(np.arange(sz[0], dtype=np.float32), np.arange(sz[1], dtype=np.float32))
         fb = np.linalg.norm(fw + cv2.remap(bw, gx + fw[..., 0], gy + fw[..., 1], cv2.INTER_LINEAR), axis=-1)
         fbw = np.clip(1 - (fb - 1.0) / 3.0, 0, 1).astype(np.float32)   # 1 px (at 320 px) fine, 4 px rejected
-        fw, fbw = cv2.resize(fw, (W, H)) / sc, cv2.resize(fbw, (W, H))
+        fw = cv2.resize(fw, (W, H)) * np.array([W / sz[0], H / sz[1]], np.float32)
+        fbw = cv2.resize(fbw, (W, H))
         mag = np.linalg.norm(fw, axis=-1)
         fw = fw * np.minimum(1, o.max_flow * max(W, H) / np.maximum(mag, 1e-6))[..., None]
         if lm_disp is not None:
             fw = lm_w[..., None] * lm_disp + (1 - lm_w[..., None]) * fw
             fbw = lm_w + (1 - lm_w) * fbw
         fs = Fn.grid_sample(torch.from_numpy(fw).to(dev).permute(2, 0, 1)[None], gridc, mode="bilinear",
-                            align_corners=True)[0]
-        grid = torch.stack([(xs + fs[0]) / (W - 1) * 2 - 1, (ys + fs[1]) / (H - 1) * 2 - 1], -1)[None]
+                            padding_mode="border", align_corners=False)[0]
+        xw, yw = xs + fs[0], ys + fs[1]
+        vis = vis & (xw >= 0) & (xw < W) & (yw >= 0) & (yw < H)
+        grid = photo_grid(torch.where(vis, xw, 0.), torch.where(vis, yw, 0.), W, H)
         fbw_img = torch.from_numpy(fbw).to(dev)
-    P = Fn.grid_sample(im_t, grid, mode="bilinear", align_corners=True)[0].permute(1, 2, 0)
+    P = Fn.grid_sample(im_t, grid, padding_mode="border", align_corners=False)[0].permute(1, 2, 0)
     # image-space confidence, smoothed in the image so that it does not break into patches on the atlas
     ci = ok_disc * aw * (fbw_img if fbw_img is not None else 1.0)
     sg = o.conf_blur * max(W, H)
     k = int(sg * 3) * 2 + 1
     if k >= 3:
         ci = torch.from_numpy(cv2.GaussianBlur(ci.float().cpu().numpy(), (k, k), sg)).to(dev)
-    c = (conf_n * Fn.grid_sample(ci[None, None], gridc, mode="bilinear", align_corners=True)[0, 0] * vis.float()).clamp(0, 1)
+    weight = conf_n * Fn.grid_sample(ci[None, None], gridc, padding_mode="border", align_corners=False)[0, 0]
+    c = torch.where(vis & torch.isfinite(weight), weight, 0.).clamp(0, 1)
     log(f"projection: {vis.sum().item()} visible texels of {covered.sum().item()}, confidence > 0.5 on {(c > 0.5).sum().item()}")
 
     # 5. blend

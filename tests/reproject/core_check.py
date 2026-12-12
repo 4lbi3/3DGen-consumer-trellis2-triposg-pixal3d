@@ -251,6 +251,12 @@ def part_poisson():
           torch.isfinite(R2).all().item() and torch.equal(R2, R),
           f"{int(torch.isfinite(R2).sum())}/{R2.numel()} finite")
 
+    bad = c.clone()
+    bad[unseen] = float("nan")
+    bad[unseen.nonzero()[:3].unbind(1)] = float("inf")
+    clean = core.solve_poisson(T, P2, bad, valid_r, valid_d, covered, 1., 1., 600, log.append)
+    check("nonfinite confidence has zero weight", torch.equal(clean, R))
+
     # a texture that is constant up to rounding: the iteration must stop, not divide 0 by 0
     T = torch.full((6, 6, 3), 0.3) + torch.randn(6, 6, 3, generator=g) * 1e-7
     valid_r, valid_d = edges(6, 6)
@@ -320,6 +326,14 @@ def part_landmarks():
     assert not (rast0[1, 1, 3] > 0)
 
     cases = []
+    outside = Lr.copy()
+    outside[:, 0] = -1
+    filled = rast0.clone()
+    filled[..., 3] = 1
+    for render, photo in ((outside, Lp), (Lr, outside)):
+        _, info = refit(X, F, cam0, filled, render, photo, fg)
+        check("no out-of-frame landmark pairs", info["hits"] == 0 and info["refit"] == "skipped", str(info))
+
     # 263 hits: the points 263..477 of the render miss the mesh (the eye corner 263 among them)
     Lr_a = Lr.copy()
     Lr_a[263:] = off
@@ -358,7 +372,48 @@ def part_landmarks():
         check(f"landmarks ({label}): refit skipped and declared, camera kept", ok, f"info {info}")
 
 
-PARTS = {"perspective": part_perspective, "poisson": part_poisson, "landmarks": part_landmarks}
+def part_pixels():
+    import tempfile
+    from unittest.mock import patch
+    from PIL import Image
+    import trimesh
+    cam = dict(yaw=0., pitch=0., roll=0., dist=1., fov=90., cx=0., cy=0.)
+    # World x = (pixel x - 32) / 32. Pixel 17 is occluded, 18 and 63 are visible.
+    points = [[(x - 32) / 32, -0.5 / 32, 0.] for x in (17.5, 18.5, 63.5, 64.5)]
+    points.append([1., 0., 1.])
+    zbuf = torch.ones(64, 64)
+    zbuf[:, 17] = 0.5
+    x, y, _, seen = core.texel_visibility(torch.tensor([points]), torch.ones(1, 5, dtype=torch.bool),
+                                         cam, zbuf, 64, 64)
+    check("one-pixel occluder and last column", seen.tolist() == [[False, True, True, False, False]], str(seen))
+    check("camera-plane sample coordinates finite", torch.isfinite(x).all() and torch.isfinite(y).all())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst = Path(tmp) / "in.glb", Path(tmp) / "out.glb"
+        uv = np.array([[0., 0.], [1., 0.], [1., 1.], [0., 1.]])
+        mesh = trimesh.Trimesh(np.column_stack((uv, np.zeros(4))), [[0, 1, 2], [0, 2, 3]], process=False)
+        mat = trimesh.visual.material.PBRMaterial(baseColorTexture=Image.new("RGB", (32, 32), "gray"))
+        mesh.visual = trimesh.visual.TextureVisuals(uv=uv, material=mat)
+        mesh.export(src)
+        photo = np.zeros((64, 64, 3), np.uint8)
+        photo[:, 1::2] = 255
+        mask = np.zeros((64, 64), bool)
+        mask[16:48, 16:48] = True
+        cpu = torch.device("cpu")
+        # Farneback runs at 320 pixels. Five pixels there equal one pixel in the 64-pixel photo.
+        for flow, offset in ((False, 0), (True, 0), (True, 1)):
+            field = np.zeros((320, 320, 2), np.float32)
+            field[..., 0] = 5 * offset
+            with patch.object(core, "fit_camera", return_value=(cam, 1., 1.)), patch.object(torch, "device", return_value=cpu), \
+                    patch.object(core.cv2, "calcOpticalFlowFarneback", side_effect=[field, -field]):
+                report = core.reproject(src, photo, mask, dst, core.Options(flow=flow, k=0.), tmp, log=lambda _: None)
+            texture = next(iter(trimesh.load(dst).geometry.values())).visual.material.baseColorTexture
+            center = np.array(texture)[14:18, 12:20, 0]
+            check(f"GLB stripe colors, flow={flow}, offset={offset}", report["applied"] and
+                  np.array_equal(center, photo[30:34, 28 + offset:36 + offset, 0]), str(center[0]))
+
+
+PARTS = {"pixels": part_pixels, "perspective": part_perspective, "poisson": part_poisson, "landmarks": part_landmarks}
 
 
 def main():

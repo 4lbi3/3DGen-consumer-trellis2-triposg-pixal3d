@@ -87,12 +87,26 @@ if "judge" in M:
     r = subprocess.run([sys.executable, str(SCRIPT), "/nonexistent/lat.pt", "--no-off", "--verify"], capture_output=True, text=True)
     ok &= check(r.returncode == 2 and "--verify" in r.stderr and "Traceback" not in r.stderr, f"CLI exits 2 before loading anything: rc={r.returncode}")
 
+    td = runpy.run_path(str(ROOT / "shims/tiled_decoder.py"))
+    decoder = SimpleNamespace(blocks=[[0, 1], [0, 1], [0]])
+    for start in ("1:99", "99:0", "-4:0", "1:-1", "2:up"):
+        with patch.dict(os.environ, TRELLIS_DECODE_TILES="force", TRELLIS_DECODE_TILE_FROM=start):
+            try:
+                td["tile_start"](decoder)
+                ok &= check(False, f"invalid tile start accepted: {start}")
+            except ValueError:
+                pass
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "ref.pt"
         cmd = [sys.executable, str(SCRIPT), str(Path(tmp) / "missing.pt"), "--verify"]
         r = subprocess.run(cmd + ["--save-ref", str(path)], capture_output=True, text=True)
         ok &= check(r.returncode == 2 and "--save-ref" in r.stderr and not path.exists()
                     and "Traceback" not in r.stderr, "--verify --save-ref exits 2 without writing")
+        torch.save(neg["shape"], path)
+        out = Path(tmp) / "out.pt"
+        r = subprocess.run(cmd + ["--against", str(path), "--save-ref", str(out), "--json", str(out.with_suffix(".json"))],
+                           capture_output=True, text=True)
+        ok &= check(r.returncode == 2 and "--save-ref" in r.stderr and not out.exists(), "save cannot mask comparison")
         for invalid in (None, neg["missing field"]):
             torch.save(invalid, path)
             r = subprocess.run(cmd + ["--no-off", "--against", str(path)], capture_output=True, text=True)
@@ -101,13 +115,16 @@ if "judge" in M:
 
         # Run main with a stub decoder and real PyTorch serialization. A successful measure-only
         # run is legitimate, but the same verdict with --verify is always an error.
-        def invoke(options, output, force_uncompared=False):
+        def invoke(options, output, force_uncompared=False, decoders=("shape", "texture")):
             report = Path(tmp) / "report.json"
             lat = Path(tmp) / "lat.pt"
             torch.save({"pipeline": "512"}, lat)
             fake = SimpleNamespace(Engine=lambda **kw: SimpleNamespace(pipe=None), STATS=[], PROFILE_MARKS=[])
             mods = dict.fromkeys(("engine", "lean_decoder", "tiled_decoder"), fake)
-            overrides = {"run": lambda *args: (output, {})}
+            def decode(*args):
+                fake.STATS.extend(dict(decoder=d, tiles=1, kept_last_level=8) for d in decoders)
+                return output, {}
+            overrides = {"run": decode}
             if force_uncompared:
                 overrides["judge"] = lambda *args: (NC, None)
             argv = [str(SCRIPT), str(lat), "--no-off", "--budgets", "100", "--json", str(report), *options]
@@ -122,9 +139,13 @@ if "judge" in M:
 
         torch.save(ref, path)
         verify = ["--verify", "--against", str(path)]
+        ok &= check(bool(args(ns(verify=True, budgets="", against=str(path)))), "whole-only is not a tiled verification")
         ok &= check(invoke([], make()) == (0, NC), "--no-off alone measures")
         ok &= check(invoke(verify, make()) == (0, "identical"), "verified identity exits 0")
         ok &= check(invoke(verify, neg["+0 -> -0"]) == (1, "differs"), "verified mismatch exits 1")
+        for decoders in ((), ("shape",), ("texture",), ("shape", "shape")):
+            ok &= check(invoke(verify, make(), decoders=decoders) == (1, NC),
+                        f"incomplete tiled execution rejected: {decoders}")
         ok &= check(invoke(verify, make(), True) == (1, NC), "uncompared verification exits 1")
 else:
     ok = False

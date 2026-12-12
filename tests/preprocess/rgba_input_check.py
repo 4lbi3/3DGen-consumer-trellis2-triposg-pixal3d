@@ -159,15 +159,24 @@ def part_fixtures():
             removal = mask is not None
             check(("Background removal" in str(result)) == removal,
                   f"{name}: the message names {'background removal' if removal else 'the cut-out'}")
-    # Known cost, as in the staged mode: a mask opaque everywhere is not a cut-out for preprocess_image, which runs
-    # background removal on it once more (same RGB, same mask from a deterministic remover: same crop).
+    # The alpha decision belongs to the original input, even if a resize loses the last non-opaque pixel.
+    almost = Image.new("RGBA", (2048, 1200), (50, 80, 120, 255))
+    almost.putpixel((200, 200), (50, 80, 120, 254))
+    remover = Remover(0)
+    expected = pipe_with(Remover(0)).preprocess_image(almost)
+    got, text = outcome(lambda: preprocess_checked(pipe_with(remover), almost))
+    check(isinstance(got, Image.Image) and same(expected, got) and remover.calls == 0,
+          f"resize preserves alpha decision ({text}, calls {remover.calls})")
+    for n in (1, 2):
+        got, text = outcome(lambda: preprocess_checked(pipe_with(Remover(255)), rgba(n, background=255)))
+        check(isinstance(got, InputImageError), f"opaque {n}x{n} refused ({text})")
     photo = rgba(32, background=255).convert("RGB")
     old_remover, new_remover = Remover(255), Remover(255)
     old = pipe_with(old_remover).preprocess_image(photo.copy())
     new = preprocess_checked(pipe_with(new_remover), photo.copy())
-    check(same(old, new) and (old_remover.calls, new_remover.calls) == (1, 2),
+    check(same(old, new) and (old_remover.calls, new_remover.calls) == (1, 1),
           f"background removal opaque everywhere: same crop, removal calls {old_remover.calls} -> "
-          f"{new_remover.calls} (known: a second call)")
+          f"{new_remover.calls}")
 
 
 class NoRuntime:
