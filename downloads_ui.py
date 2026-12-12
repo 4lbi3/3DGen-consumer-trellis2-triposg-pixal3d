@@ -269,11 +269,11 @@ def describe(plan):
     """What is missing, as Markdown."""
     n = len(plan.missing)
     lines = ["### Download needed",
-             f"{'One item is' if n == 1 else f'{n} items are'} not on this computer yet: "
+             f"{'One item is' if n == 1 else f'{n} items are'} missing or incomplete: "
              f"**{gb(plan.download_bytes)}** to download, once. Then the generation starts with the settings you "
              "chose.",
              "", "| Item | Download | On disk | Peak on disk | License |", "|---|---|---|---|---|"]
-    lines += [f"| {i.name} | {gb(i.download_bytes)} | {gb(i.disk_bytes)} | {gb(i.peak_bytes)} | {i.license} |"
+    lines += [f"| {i.repair_label} | {gb(i.download_bytes)} | {gb(i.disk_bytes)} | {gb(i.peak_bytes)} | {i.license} |"
               for i in plan.missing]
     lines.append("")
     for path, required, free in plan.disks:

@@ -1,0 +1,84 @@
+"""CPU regressions for hidden_faces_compare. Use --fixtures DIR to also write the GPU campaign meshes."""
+import argparse
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+import trimesh
+
+import hidden_faces_compare as compare
+
+
+def plane(hole):
+    axis = [-0.4, -0.008, 0.008, 0.4]
+    vertices = [(x, y, 0) for y in axis for x in axis]
+    faces = []
+    for i in range(3):
+        for j in range(3):
+            if hole and i == j == 1:
+                continue
+            k = 4 * i + j
+            faces.extend([(k, k + 1, k + 5), (k, k + 5, k + 4)])
+    cube = trimesh.creation.box(extents=[0.12] * 3).apply_translation([0.50, 0.32, 0.05])
+    return trimesh.util.concatenate([trimesh.Trimesh(vertices, faces, process=False), cube])
+
+
+def fixtures(directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    trimesh.creation.box().apply_translation([10, 10, 10]).export(directory / "translated.glb")
+    trimesh.creation.cylinder(radius=0.25, height=1.0, sections=128).export(directory / "thin.glb")
+    trimesh.creation.annulus(r_min=0.20, r_max=0.45, height=0.18, sections=48).export(directory / "ring.glb")
+
+
+def check(directory):
+    fixtures(directory)
+    translated = directory / "translated.glb"
+    plane(False).export(directory / "full.glb")
+    plane(True).export(directory / "hole.glb")
+    full, hole = directory / "full.glb", directory / "hole.glb"
+    for path in (translated, full, hole):
+        m = compare.compare_glbs(path, path, device="cpu")
+        assert all(compare.geometry_checks(m).values()), m
+        assert m["iou_min"] == 1.0
+        print("PASS identical", path.name)
+    m = compare.compare_glbs(full, hole, device="cpu")
+    print("opening", m)
+    assert m["interior_lost_max"] >= 9 and not compare.geometry_checks(m)["T2_no_new_openings"]
+    assert m["before_to_after_max_voxels"] > 1 and m["dist_max_voxels"] < 1
+    empty = np.zeros((16, 16), bool)
+    z = np.zeros_like(empty, float)
+    assert compare.view_metrics(empty, z, empty, z)[:3] == (1, 0, 0)
+    mask = ~empty
+    trimmed = mask.copy()
+    trimmed[0] = False
+    assert compare.view_metrics(mask, z, trimmed, z)[1] == 0
+    assert compare.view_metrics(mask, z, empty, z)[0] == 0
+    assert compare.view_metrics(mask, z, mask, z + 1)[2] == 1
+    args = SimpleNamespace(resolution=512, texture_size=1024, faces=200000, project=1.0)
+    assert compare.mesh_params(args).extra["remesh_project"] == 1.0
+    run = dict(faces_tested=12, export_seconds=1, peak_allocated_mib=1, visibility_input_md5="same")
+    case = dict(metrics=compare.compare_glbs(translated, translated, device="cpu"), remesh_project=1,
+                runs={"before": dict(run), "after": dict(run)}, glb_equal=False, newly_hidden=0, no_longer_hidden=0)
+    assert not compare.verdict(case, False)["projection_in_bounds"]
+    for row in case["runs"].values():
+        row["projection"] = dict(factor=1, faces=12, faces_out_of_bounds=0)
+    assert all(compare.verdict(case, False).values())
+    assert not compare.verdict(case, True)["identical_glb"]
+    case["glb_equal"] = True
+    assert all(compare.verdict(case, True).values())
+    case["runs"]["after"]["projection"]["faces_out_of_bounds"] = 1
+    assert not compare.verdict(case, False)["projection_in_bounds"]
+    print("PASS visibility, projection evidence and identical control")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixtures", type=Path)
+    args = parser.parse_args()
+    torch.set_num_threads(2)
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(tmp))
+    if args.fixtures:
+        fixtures(args.fixtures)

@@ -6,6 +6,9 @@ distributed under the projects' own licenses; the original notices are reproduce
 
 ## TRELLIS.2 (including o-voxel)
 
+The test fixture `tests/downloads/pipeline.json` is the unmodified manifest of
+[microsoft/TRELLIS.2-4B](https://huggingface.co/microsoft/TRELLIS.2-4B/blob/af44b45f2e35a493886929c6d786e563ec68364d/pipeline.json).
+
 https://github.com/microsoft/TRELLIS.2 — commit `75fbf0183001ed9876c8dbb35de6b68552ee08bd`
 
 ```

@@ -264,6 +264,8 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     menus = {stage: Menu(window.models, [(s.label, s.key, [(stage, s.key)]) for s in specs])
              for stage, specs in (("background", bg_specs), ("shape", shape_specs))}
     post_specs = {s.key: s for s in registry.list("post")}
+    reprojection = registry.specs["post"].get("reproject")
+    post_options = [o for o in reprojection.options if o.name != "landmarks"] if reprojection else []
     # the first that can run here, else the stage default (shown as not available): its settings fill the page
     bg_default, shape_default = (menus[s].read()[2] or registry.default(s).key for s in ("background", "shape"))
 
@@ -382,7 +384,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     def use_background(path, folder):
         """The cut-out that the shape phase starts from."""
         gallery, folders = catalogue(path, "background", folder, folder, "used by Shape")
-        return {bg_used: folder, bg_gallery: gallery, bg_items: folders,
+        return {bg_used: folder, tx_sources: [folder, None], bg_gallery: gallery, bg_items: folders,
                 sh_input: str(Path(folder) / "rgba.png") if folder else None,
                 sh_from: caption(folder) if folder else "Remove the background first.",
                 bg_card: _card("background", folder, _short(folder) if folder else "Nothing yet")}
@@ -391,7 +393,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         """The mesh that the texture phase starts from; "remove transparent backdrops" follows the model of the mesh."""
         gallery, folders = catalogue(path, "shape", folder, folder, "used by Texture")
         n = len(folders)
-        return {sh_used: folder, sh_gallery: gallery, sh_items: folders,
+        return {sh_used: folder, tx_sources: None, sh_gallery: gallery, sh_items: folders,
                 tx_input: shape_preview(folder) if folder else None,
                 tx_from: caption(folder) if folder else "Generate a shape first, or use an external mesh.",
                 tx_alpha: gr.update(value=job_of(path).export_default(folder, "alpha_mask", False)) if folder
@@ -425,15 +427,20 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     # a run works on (job, result of the stage before) goes through a hidden textbox: its value is fixed when the run is
     # sent, while a State is read, and a dropdown checked against the choices of the open job, when a queued run begins.
 
-    def request(path, source=None):
-        return json.dumps([path, source])
+    def request(path, source=None, *backgrounds):
+        return json.dumps([path, source, *backgrounds])
 
-    def of_request(text):
-        path, source = json.loads(text)
+    def of_request(text, reproject=False):
+        path, source, *backgrounds = json.loads(text)
         job = Path(path).resolve()
         if job.parent not in roots or (source and job not in Path(source).resolve().parents):
             raise gr.Error("Not a job of this folder.")       # the text comes from the browser
-        return path, source
+        # A disabled post must not require its cut-out to still exist.
+        for folder in backgrounds if reproject else backgrounds[:1]:
+            if folder and (Path(folder).resolve().parent != job / "background"
+                           or not (Path(folder) / "rgba.png").is_file()):
+                raise gr.Error("The selected cut-out is missing from this job.")
+        return path, source, *backgrounds
 
     def new_job():
         return job_view(None)
@@ -459,6 +466,13 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             chosen["background"] = before(job, folder, "parent")
         chosen = {k: v for k, v in chosen.items() if v}
         page = job_view(str(job), chosen=chosen, texture_file=file)
+        if phase == "texture":
+            # Keep each input of the selected version, even on an upload (no shape parent). A new choice
+            # of mesh or cut-out clears these overrides in use_shape or use_background.
+            version = Path(page[tx_file]).parent
+            bg = meta_ref(job, read_meta(folder), "background")
+            post_bg = meta_ref(job, read_meta(version), "background") if version != folder else None
+            page[tx_sources] = [str(bg) if bg else None, str(post_bg) if post_bg else None]
         return {**page, **settings(results_of(page)), landing: phase}
 
     def results_of(page):
@@ -514,7 +528,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             shown = Path(results["texture_file"]).parent.resolve() if results.get("texture_file") else None
             post = read_meta(shown) if shown and shown != Path(results["texture"]).resolve() else {}
             page[tx_reproj] = post.get("model") == "reproject"
-            page[tx_lm] = bool(page[tx_reproj] and (post.get("params") or {}).get("landmarks"))
+            options = (post.get("params") or {}) if page[tx_reproj] else {}
+            landmarks = bool(options.get("landmarks"))
+            page[tx_lm] = gr.update(value=landmarks, interactive=landmarks_ready or landmarks)
+            page.update({widget: options.get(opt.name, opt.default) for opt, widget in zip(post_options, tx_post)})
         return page
 
     def shape_settings(key, p):
@@ -561,8 +578,13 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         start_shape(path, background)
         return ([] if background else [("background", registry.default("background").key)]) + [("shape", key)], None
 
-    def need_texture(path, shape, key, *opt_values):
+    def check_landmarks(reproject, landmarks):
+        if reproject and landmarks and not landmarks_ready:
+            raise gr.Error("MediaPipe is unavailable. Uncheck 'Align faces with landmarks' or install it first.")
+
+    def need_texture(path, shape, key, reproject, landmarks, *opt_values):
         start_texture(path, shape)
+        check_landmarks(reproject, landmarks)
         spec, fmt = registry.get("texture", key), read_meta(shape).get("state_format")
         if not spec.accepts_external_mesh and fmt not in spec.accepts_states:
             raise gr.Error(f"{spec.label} needs a shape made by its own model; choose another model for this one.")
@@ -583,10 +605,13 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             raise gr.Error("Remove the background first (1 · Background).")
         return request(path, background), gr.update(interactive=False)
 
-    def start_texture(path, shape):
+    def start_texture(path, shape, background=None, sources=None):
         if not path or not shape:
             raise gr.Error("Generate a shape first (2 · Shape), or use an external mesh.")
-        return request(path, shape), gr.update(interactive=False)
+        selected, post_bg = sources or (None, None)
+        parent = meta_ref(path, read_meta(shape), "parent")
+        texture_bg = selected or (str(parent) if parent else background)
+        return request(path, shape, texture_bg, post_bg), gr.update(interactive=False)
 
     def enable():
         return gr.update(interactive=True)
@@ -608,7 +633,8 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     def finish_background(path, result):
         if not arrived(path, result):
             return {job_path: gr.skip()}
-        return {**view_background(result["folder"]), **use_background(path, result["folder"])}
+        # New cut-outs apply to uploaded meshes. Generated meshes keep their own parent by default.
+        return {**view_background(result["folder"]), **use_background(path, result["folder"]), tx_sources: None}
 
     def run_shape(req, key, seed, randomize, steps, *opt_values, progress=gr.Progress(track_tqdm=True)):
         path, background = of_request(req)
@@ -642,22 +668,29 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     def run_texture(req, key, seed, steps, texture_size, faces, simplifier, normal_map, remove_hidden, alpha_mask,
                     reproject, landmarks, *rest, progress=gr.Progress(track_tqdm=True)):
-        """`rest`: the values of the texturers' options, then the export device (last: the API keeps its order)."""
-        path, shape = of_request(req)
+        """Keep the original API order: texturer options, export device, then the new reprojection controls."""
+        path, shape, *sources = of_request(req, reproject)
+        background, post_bg = sources or (None, None)  # requests made before separate cut-outs
+        check_landmarks(reproject, landmarks)
         job = job_of(path)
-        opt_values, device = rest[:len(tex_opts.slots)], rest[len(tex_opts.slots):] or ("gpu",)
+        n = len(tex_opts.slots)
+        opt_values = rest[:n]
+        device = rest[n] if len(rest) > n else "gpu"
         params = TextureParams(seed=int(seed), steps=int(steps) or None, texture_size=int(texture_size),
                                faces=int(faces), simplifier=simplifier, normal_map=bool(normal_map),
                                remove_hidden=bool(remove_hidden), alpha_mask=bool(alpha_mask),
-                               export_device=device[0] or "gpu", extra=tex_opts.values(key, opt_values))
+                               export_device=device or "gpu", extra=tex_opts.values(key, opt_values))
         try:
-            folder = job.run_texture(key, params, shape=shape, progress=lambda f, t: progress(f, desc=t))
+            folder = job.run_texture(key, params, shape=shape, background=background,
+                                     progress=lambda f, t: progress(f, desc=t))
         except ValueError as e:
             raise gr.Error(str(e))
         glb = folder / "model.glb"
         if reproject:
             progress(0.95, desc="Reprojecting the photo")
-            glb = job.run_post("reproject", texture=folder, landmarks=bool(landmarks)) / "model.glb"
+            options = {opt.name: v for opt, v in zip(post_options, rest[n + 1:])}
+            glb = job.run_post("reproject", texture=folder, background=post_bg,
+                               landmarks=bool(landmarks), **options) / "model.glb"
         return {"job": path, "folder": str(folder), "file": str(glb)}
 
     def finish_texture(path, result):
@@ -707,6 +740,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     # ------------------------------------------------------------------ layout
 
     job_path = gr.State(None)
+    tx_sources = gr.State(None)  # selected texture and post cut-outs, frozen into the request before queueing
     bg_result, sh_result, tx_result = gr.State(None), gr.State(None), gr.State(None)   # last finished run per phase
     bg_shown, sh_shown, tx_shown = gr.State(None), gr.State(None), gr.State(None)      # the result in the viewer
     bg_used, sh_used = gr.State(None), gr.State(None)                                  # what the next phase works on
@@ -826,7 +860,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
                         tx_lm = gr.Checkbox(value=False, label="Align faces with landmarks (MediaPipe, Apache-2.0)",
                                             interactive=landmarks_ready,
                                             info=None if landmarks_ready else
-                                            "Not installed: run tools/setup_landmarks.sh")
+                                            "Not installed: uncheck this option or run tools/setup_landmarks.sh")
+                        # Numeric thresholds may have more precision than a slider step (e.g. saved by the CLI).
+                        tx_post = [gr.Number(value=o.default, minimum=o.minimum, maximum=o.maximum, label=o.label)
+                                   if isinstance(o.default, float) else _option_widget(o) for o in post_options]
                     tx_run = gr.Button("Texture and export", variant="primary")
                 with gr.Column(scale=2):
                     tx_view = gr.Model3D(label="Output: textured model", height=520, display_mode="solid",
@@ -842,12 +879,14 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     of_background = [bg_shown, bg_view, bg_info, bg_stats, bg_use]
     of_shape = [sh_shown, sh_view, sh_info, sh_stats, sh_use]
     of_texture = [tx_shown, tx_view, tx_file, tx_info, tx_stats]
-    to_shape = [bg_used, bg_gallery, bg_items, sh_input, sh_from, bg_card]
+    to_shape = [bg_used, bg_gallery, bg_items, sh_input, sh_from, bg_card, tx_sources]
     way = [tx_key, tx_way, tx_again, tex_opts.sheet]
-    to_texture = [sh_used, sh_gallery, sh_items, tx_input, tx_from, tx_alpha, sh_card, tx_model, tx_note] + way
+    to_texture = [sh_used, sh_gallery, sh_items, tx_input, tx_from, tx_alpha, sh_card, tx_model, tx_note,
+                  tx_sources] + way
     textures = [tx_gallery, tx_items, tx_card]
     tab = [job_path, job_name, new, image, bg_run, sh_run, tx_run] + of_background + to_shape + of_shape + to_texture \
         + of_texture + textures
+    tab = list(dict.fromkeys(tab))  # both input selections update tx_sources
     values = [tx_steps, tx_size, tx_faces, tx_simpl, tx_normal, tx_hidden, tx_alpha] + tex_opts.widgets + [tx_applied]
 
     def follow(event):
@@ -858,7 +897,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     follow(gr.on([image.input, image.clear], detach_job, [job_path], tab, queue=False))
 
     # a result of Generate made again also brings its cut-out
-    rebuilt = [job_path, sh_seed] + of_background + to_shape + of_shape + to_texture
+    rebuilt = list(dict.fromkeys([job_path, sh_seed] + of_background + to_shape + of_shape + to_texture))
 
     def open_phase(phase):
         """Browser side: a click on that phase's card."""
@@ -915,10 +954,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     follow(tx_again.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **each, **quiet))
     tx_reset.click(lambda folder, key: recommend_texture(folder, key, None), [sh_used, tx_key], values, api_name=False,
                    **quiet)
-    window.guard(tx_run, need_texture, [job_path, sh_used, tx_key] + tex_opts.widgets, chain(
-        tx_run, start_texture, ([job_path, sh_used], [tx_req, tx_run]),
+    window.guard(tx_run, need_texture, [job_path, sh_used, tx_key, tx_reproj, tx_lm] + tex_opts.widgets, chain(
+        tx_run, start_texture, ([job_path, sh_used, bg_used, tx_sources], [tx_req, tx_run]),
         run_texture, ([tx_req, tx_key, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl, tx_normal, tx_hidden, tx_alpha,
-                       tx_reproj, tx_lm] + tex_opts.widgets + [tx_export], [tx_result]), tx_view,
+                       tx_reproj, tx_lm] + tex_opts.widgets + [tx_export] + tx_post, [tx_result]), tx_view,
         finish_texture, ([job_path, tx_result], [job_path] + of_texture + textures)), shown)
 
     def opened(event):
@@ -928,7 +967,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     restored = list(dict.fromkeys(
         tab + [bg_model, sh_model, sh_applied, sh_seed, sh_random, sh_steps, shape_opts.sheet, tx_model, tx_seed,
-               tx_reproj, tx_lm, tx_export, landing] + shape_opts.widgets + way + values))
+               tx_reproj, tx_lm, tx_export, landing] + shape_opts.widgets + way + values + tx_post))
 
     def open_from(event, folder):
         """On `event`, with the tab open: the result (or the job of Generate) in the State `folder`, in its phase."""

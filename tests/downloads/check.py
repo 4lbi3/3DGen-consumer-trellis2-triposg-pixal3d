@@ -28,7 +28,7 @@ sys.modules.setdefault("torch", types.SimpleNamespace(version=types.SimpleNamesp
 import download_models
 import model_weights as mw
 from models.pixal3d import weights as pw
-from stages.registry import Registry, discover
+from stages.registry import Registry, TextureParams, discover
 
 mw.ROOT, real_root = Path(tmp.name), mw.ROOT
 
@@ -50,7 +50,15 @@ def put_item(key):
     else:
         for name, size, _ in i.files:
             put(i.path(name), size)
+            if name == "pipeline.json":
+                i.path(name).write_bytes(Path(__file__).with_name(name).read_bytes())
 
+
+# Keep the ninth positional argument of the public constructor (before export_device was added).
+extra = {"resolution": 512}
+params = TextureParams(42, 12, 1024, 50000, "auto", True, True, None, extra)
+assert params.extra is extra and params.export_device == "gpu"
+assert TextureParams(extra=extra, export_device="cpu").export_device == "cpu"
 
 # data: pins, pipelines, totals
 for key, i in mw.ITEMS.items():

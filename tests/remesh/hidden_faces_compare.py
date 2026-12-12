@@ -3,33 +3,30 @@
 Usage: source env.sh && python tests/remesh/hidden_faces_compare.py --out DIR --postprocess FILE [--remeshing FILE]
            [--pipeline 512|1024] [--faces 500000] [--texture-size 2048] [--project 1.0] IMAGE...
        ... --mesh MESH [--mesh MESH ...] [--resolution 512] [--faces 200000] IMAGE...   (one mesh per image)
-Each image is generated once with the normal mode's options (seed 42, 12 steps, the UI's recommended faces and texture
-size, hidden faces dropped). The decoded mesh is then exported twice in the same process, from the same copy: "before"
-with the installed o_voxel / cumesh code, "after" with the functions of FILE (a patched postprocess.py: _hidden_faces
-and _mark_large_faces; a patched remeshing.py: _guarded_projection, used with --project > 0). The order of the two
-exports alternates from one image to the next. With --mesh the images are not generated: each mesh is textured
-with the staged texturer "TRELLIS.2 texture on any mesh" (remesh on, its default) and the image, and that texturer's
-export runs twice the same way. Recorded per export: seconds, allocated peak, the faces found hidden
-(and which), the source triangles over 2 cells and the occupancy cells they add, the projection stats and the faces
-out of its bounds. Then the two GLBs are compared, from 26 orthographic directions at 512 px: silhouette IoU, see-
-through pixels (inside both silhouettes, the after surface more than 2 voxels deeper than the before one: a new
-opening), the distance from the after surface to the before one, boundary edges.
+For each decoded mesh, export twice (alternating order). The installed exporter calls the before and after
+versions of _hidden_faces and, with --project > 0, _guarded_projection. Supply --before-postprocess and
+--before-remeshing to use a known baseline instead of the installed functions. With projection enabled,
+use different projection sources or run --control for identical functions on both sides. Function hashes
+are printed at startup. Both runs have the same instrumentation, without occupancy-grid reductions.
 
+Compare 26 common orthographic views at 512 px, centered and scaled once by the joint bounding box.
+Both masks empty means IoU 1. Count new background inside the reference (except its one-pixel rim) and
+depth increases over two voxels where both surfaces are visible. Sample both directions for distances.
+The reverse distance includes intentionally removed hidden surfaces and is diagnostic.
 Thresholds (fixed before the run; "voxel" = 1/512 of the unit box):
   T1 silhouette IoU >= 0.999 in every view
   T2 see-through pixels <= 0.1% of the silhouette in every view, and no see-through cluster of 9 or more connected
      pixels in any view (a new opening visible from outside)
   T3 distance after -> before: p99 <= 1 voxel
   T4 export time: after <= before + max(5%, 2 s); allocated peak: after <= before + 64 MiB
-When the hidden-face masks are equal and the inputs of the visibility test are the same bytes, the GLBs must be equal
-(any other difference is noise of the run, reported as such). Writes DIR/results.json; prints PASS or FAIL.
+Only --control requires byte-identical GLBs, visibility inputs and masks. Asset comparisons report GLB
+hashes for diagnosis. Writes DIR/results.json and exits nonzero on any failed or incomplete case.
 """
 import argparse
 import copy
 import hashlib
 import importlib.util
 import json
-import math
 import shutil
 import sys
 import time
@@ -40,6 +37,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "shims"))
 
 VOXEL = 1 / 512
 IOU_MIN, SEE_THROUGH_MAX, P99_MAX = 0.999, 0.001, 1 * VOXEL
@@ -66,20 +64,22 @@ def load_module(name, path):
     return module
 
 
-def install_hooks(postprocess_file, remeshing_file):
+def install_hooks(a):
+    import inspect
     import o_voxel.postprocess as installed
     import cumesh.remeshing as installed_remesh
-    fixed = load_module("postprocess_fixed", postprocess_file)
-    mark = fixed._mark_large_faces
 
-    def mark_recorded(occ, *a, **k):
-        before = int(occ.sum())
-        sync()
-        t = time.time()
-        mark(occ, *a, **k)
-        sync()
-        STATE["rec"]["mark_seconds"] = round(time.time() - t, 3)
-        STATE["rec"]["cells_added"] = int(occ.sum()) - before
+    def digest(fn):
+        return hashlib.sha256(inspect.getsource(fn).encode()).hexdigest()
+
+    baseline = load_module("post_before", a.before_postprocess) if a.before_postprocess else installed
+    candidate = load_module("post_after", a.postprocess)
+    posts = {"before": baseline, "after": candidate}
+    visibility = {key: mod._hidden_faces for key, mod in posts.items()}
+    sources = {}
+    for key, mod in posts.items():
+        sources[key] = {"hidden_sha256": digest(visibility[key]),
+                        "mark_sha256": digest(mod._mark_large_faces) if hasattr(mod, "_mark_large_faces") else None}
 
     def hidden(vertices, faces, orig_vertices, orig_faces, grid=512, **k):
         rec = STATE["rec"]
@@ -90,38 +90,53 @@ def install_hooks(postprocess_file, remeshing_file):
         rec["source_faces_over_2_cells"] = int((longest > 2).sum())
         rec["source_longest_edge_cells"] = round(float(longest.max()), 2)
         del tri, longest
-        fixed._mark_large_faces = mark_recorded if STATE["mode"] == "after" else (lambda *a, **kw: None)
         sync()
-        t = time.time()
-        mask = fixed._hidden_faces(vertices, faces, orig_vertices, orig_faces, grid=grid, **k)
+        t = time.perf_counter()
+        mask = visibility[STATE["mode"]](vertices, faces, orig_vertices, orig_faces, grid=grid, **k)
         sync()
-        rec["hidden_seconds"] = round(time.time() - t, 3)
+        rec["hidden_seconds"] = round(time.perf_counter() - t, 3)
         rec["faces_tested"] = int(faces.shape[0])
         rec["hidden"] = int(mask.sum())
         rec["mask"] = mask.cpu()
         return mask
 
-    installed._hidden_faces = hidden
-    if remeshing_file:
-        fixed_remesh = load_module("cumesh.remeshing_fixed", remeshing_file)
-        old_gp = installed_remesh._guarded_projection
+    if a.project > 0:
+        old = load_module("cumesh.before", a.before_remeshing) if a.before_remeshing else installed_remesh
+        new = load_module("cumesh.after", a.remeshing) if a.remeshing else installed_remesh
+        projections = {"before": old._guarded_projection, "after": new._guarded_projection}
+        for key, fn in projections.items():
+            sources[key]["projection_sha256"] = digest(fn)
 
         def projection(v, f, target, factor, **k):
-            gp = fixed_remesh._guarded_projection if STATE["mode"] == "after" else old_gp
+            gp = projections[STATE["mode"]]
             sync()
-            t = time.time()
+            t = time.perf_counter()
             nv, stats = gp(v, f, target, factor, **k)
             sync()
+            elapsed = time.perf_counter() - t
             fl = f.long()
-            n = lambda x: torch.linalg.cross(x[fl[:, 1]] - x[fl[:, 0]], x[fl[:, 2]] - x[fl[:, 0]], dim=-1)
-            n0, n1 = n(v), n(nv)
+            def normal(x):
+                return torch.linalg.cross(x[fl[:, 1]] - x[fl[:, 0]], x[fl[:, 2]] - x[fl[:, 0]], dim=-1)
+            n0, n1 = normal(v), normal(nv)
             a0 = n0.norm(dim=1)
-            out = (a0 > 0) & (((n0 * n1).sum(1) <= 0) | (n1.norm(dim=1) < 0.1 * a0))
-            STATE["rec"]["projection"] = {**stats, "seconds": round(time.time() - t, 3),
+            out = (~torch.isfinite(n1).all(1) |
+                   ((a0 > 0) & (((n0 * n1).sum(1) <= 0) | (n1.norm(dim=1) < 0.1 * a0))))
+            STATE["rec"]["projection"] = {**stats, "factor": float(factor), "seconds": round(elapsed, 3),
                                           "faces_out_of_bounds": int(out.sum()), "faces": int(fl.shape[0])}
             return nv, stats
 
+    print(json.dumps({"sources": sources}), flush=True)
+    if a.control and sources["before"] != sources["after"]:
+        raise ValueError("--control requires the same functions on both sides")
+    if not a.control:
+        if sources["before"] == sources["after"]:
+            raise ValueError("identical sources: provide an independent baseline or use --control")
+        if a.project > 0 and sources["before"]["projection_sha256"] == sources["after"]["projection_sha256"]:
+            raise ValueError("identical projections: supply distinct --before-remeshing and --remeshing sources")
+    installed._hidden_faces = hidden
+    if a.project > 0:
         installed_remesh._guarded_projection = projection
+    return sources
 
 
 def mesh_to_cpu(mesh):
@@ -165,8 +180,8 @@ def directions():
 def render(ctx, v, f, d):
     """Orthographic mask and depth (distance along the view direction, nearer = smaller) looking along -d."""
     import nvdiffrast.torch as dr
-    z = torch.tensor(d, dtype=torch.float32, device="cuda")
-    helper = torch.tensor([0.0, 0.0, 1.0] if abs(d[1]) > 0.9 else [0.0, 1.0, 0.0], device="cuda")
+    z = torch.tensor(d, dtype=torch.float32, device=v.device)
+    helper = torch.tensor([0.0, 0.0, 1.0] if abs(d[1]) > 0.9 else [0.0, 1.0, 0.0], device=v.device)
     x = torch.nn.functional.normalize(torch.linalg.cross(helper, z, dim=0), dim=0)
     y = torch.linalg.cross(z, x, dim=0)
     depth = -(v @ z)
@@ -176,53 +191,110 @@ def render(ctx, v, f, d):
     return mask, rast[0, ..., 2] * 2
 
 
-def compare_glbs(before, after):
-    import nvdiffrast.torch as dr
+def view_metrics(mb, db, ma, da):
+    """Treat matching empty views as equal. Ignore one contour pixel for coverage loss only."""
+    from scipy import ndimage
+    union = np.count_nonzero(mb | ma)
+    iou = np.count_nonzero(mb & ma) / union if union else 1.0
+    lost = ndimage.binary_erosion(mb, structure=np.ones((3, 3))) & ~ma
+    through = lost | (mb & ma & (da > db + 2 * VOXEL))
+    labels, _ = ndimage.label(through, structure=np.ones((3, 3)))
+    sizes = np.bincount(labels.ravel())[1:]
+    return (iou, through.sum() / max(mb.sum(), 1), int((sizes >= 9).sum()),
+            int(lost.sum()), int(sizes.max(initial=0)))
+
+
+def distances(v, f, reference, faces):
     import igl
+    rng = np.random.default_rng(0)
+    tri = v[f]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    if not np.isfinite(area.sum()) or area.sum() <= 0:
+        raise ValueError("mesh has no finite surface area")
+    fid = rng.choice(len(f), size=200_000, p=area / area.sum())
+    s, r = np.sqrt(rng.random(len(fid))), rng.random(len(fid))
+    pts = (tri[fid] * np.stack([1 - s, s * (1 - r), s * r], 1)[:, :, None]).sum(1)
+    tree = igl.AABB()
+    reference, faces = np.ascontiguousarray(reference), np.ascontiguousarray(faces)
+    tree.init(reference, faces)
+    sq, _, _ = tree.squared_distance(reference, faces, np.ascontiguousarray(pts))
+    dist = np.sqrt(sq) / VOXEL
+    return float(np.percentile(dist, 99)), float(dist.max())
+
+
+def compare_glbs(before, after, device="cuda"):
+    import nvdiffrast.torch as dr
     vb, fb = load_glb(before)
     va, fa = load_glb(after)
+    lo = np.minimum(vb.min(0), va.min(0))
+    hi = np.maximum(vb.max(0), va.max(0))
+    extent = float(np.max(hi - lo))
+    if not np.isfinite(extent) or extent <= 0:
+        raise ValueError("invalid common bounding box")
+    center = (hi + lo) / 2
+    vb, va = (vb - center) / extent, (va - center) / extent
     ctx = dr.RasterizeCudaContext()
-    tb = (torch.tensor(vb, dtype=torch.float32, device="cuda"), torch.tensor(fb, dtype=torch.int32, device="cuda"))
-    ta = (torch.tensor(va, dtype=torch.float32, device="cuda"), torch.tensor(fa, dtype=torch.int32, device="cuda"))
-    import scipy.ndimage
-    ious, see, clusters = [], [], []
+
+    def tensors(v, f):
+        return torch.tensor(v, dtype=torch.float32, device=device), torch.tensor(f, dtype=torch.int32, device=device)
+
+    tb, ta = tensors(vb, fb), tensors(va, fa)
+    rows = []
     for d in directions():
-        mb, db = render(ctx, *tb, d)
-        ma, da = render(ctx, *ta, d)
-        union = (mb | ma).sum().item()
-        ious.append((mb & ma).sum().item() / max(union, 1))
-        through = mb & ma & (da > db + 2 * VOXEL)
-        see.append(through.sum().item() / max(mb.sum().item(), 1))
-        labels, count = scipy.ndimage.label(through.cpu().numpy())
-        sizes = np.bincount(labels.ravel())[1:] if count else np.zeros(0, int)
-        clusters.append(int((sizes >= 9).sum()))
-    rng = np.random.default_rng(0)
-    tri = va[fa]
-    area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
-    fid = rng.choice(len(fa), size=200_000, p=area / area.sum())
-    r1, r2 = rng.random(len(fid)), rng.random(len(fid))
-    s = np.sqrt(r1)
-    pts = (tri[fid] * np.stack([1 - s, s * (1 - r2), s * r2], 1)[:, :, None]).sum(1)
-    tree = igl.AABB()
-    tree.init(np.ascontiguousarray(vb), np.ascontiguousarray(fb))
-    sq, _, _ = tree.squared_distance(np.ascontiguousarray(vb), np.ascontiguousarray(fb), np.ascontiguousarray(pts))
-    dist = np.sqrt(sq)
-    return {"faces_before": int(len(fb)), "faces_after": int(len(fa)),
+        b, a = render(ctx, *tb, d), render(ctx, *ta, d)
+        rows.append(view_metrics(*(t.cpu().numpy() for t in (*b, *a))))
+    ious, see, clusters, lost, largest = zip(*rows)
+    p99, maximum = distances(va, fa, vb, fb)
+    reverse_p99, reverse_max = distances(vb, fb, va, fa)
+    return {"faces_before": len(fb), "faces_after": len(fa), "common_extent": extent,
             "boundary_edges_before": boundary_edges(vb, fb), "boundary_edges_after": boundary_edges(va, fa),
-            "iou_min": round(min(ious), 6), "see_through_max": round(max(see), 6),
-            "see_through_clusters_max": max(clusters),
-            "dist_p99_voxels": round(float(np.percentile(dist, 99)) / VOXEL, 3),
-            "dist_max_voxels": round(float(dist.max()) / VOXEL, 3)}
+            "iou_min": float(min(ious)), "see_through_max": float(max(see)),
+            "see_through_clusters_max": max(clusters), "interior_lost_max": max(lost),
+            "largest_opening_pixels": max(largest), "dist_p99_voxels": p99, "dist_max_voxels": maximum,
+            "before_to_after_p99_voxels": reverse_p99, "before_to_after_max_voxels": reverse_max}
+
+
+def geometry_checks(m):
+    return {"T1_iou": m["iou_min"] >= IOU_MIN, "T2_see_through": m["see_through_max"] <= SEE_THROUGH_MAX,
+            "T2_no_new_openings": m["see_through_clusters_max"] == 0,
+            "T3_dist_p99": m["dist_p99_voxels"] * VOXEL <= P99_MAX}
+
+
+def verdict(case, control):
+    b, f = case["runs"]["before"], case["runs"]["after"]
+    checks = geometry_checks(case["metrics"])
+    checks.update(visibility_ran=all(r.get("faces_tested", 0) > 0 for r in (b, f)),
+                  T4_time=f["export_seconds"] <= b["export_seconds"] + max(TIME_SLACK * b["export_seconds"],
+                                                                           TIME_SLACK_S),
+                  T4_peak=(f["peak_allocated_mib"] - b["peak_allocated_mib"]) * 2**20 <= PEAK_SLACK)
+    if case["remesh_project"] > 0:
+        checks["projection_ran"] = all(r.get("projection", {}).get("factor") == case["remesh_project"]
+                                       and r["projection"]["faces"] > 0 for r in (b, f))
+        checks["projection_in_bounds"] = checks["projection_ran"] and f["projection"]["faces_out_of_bounds"] == 0
+    if control:
+        checks["identical_inputs"] = b.get("visibility_input_md5") == f.get("visibility_input_md5")
+        checks["identical_masks"] = case.get("newly_hidden") == case.get("no_longer_hidden") == 0
+        checks["identical_glb"] = case["glb_equal"]
+    return checks
 
 
 # --------------------------------------------------------------------------------------------- run
+
+def mesh_params(a):
+    from stages.registry import TextureParams
+    return TextureParams(seed=42, texture_size=a.texture_size, faces=a.faces,
+                         extra={"resolution": a.resolution, "remesh": True, "remesh_project": a.project})
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("images", nargs="+")
     ap.add_argument("--out", required=True)
     ap.add_argument("--postprocess", required=True)
-    ap.add_argument("--remeshing", default=None)
+    ap.add_argument("--remeshing")
+    ap.add_argument("--before-postprocess")
+    ap.add_argument("--before-remeshing")
+    ap.add_argument("--control", action="store_true", help="repeat identical code and require identical GLBs")
     ap.add_argument("--pipeline", default="512")
     ap.add_argument("--faces", type=int, default=500_000)
     ap.add_argument("--texture-size", type=int, default=2048)
@@ -233,13 +305,16 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     import engine as engine_module
-    install_hooks(a.postprocess, a.remeshing)
+    if not 0 <= a.project <= 1:
+        ap.error("--project must be in [0, 1]")
+    sources = install_hooks(a)
+    (out / "sources.json").write_text(json.dumps(sources, indent=2))
     if a.mesh:
         if len(a.mesh) != len(a.images):
             sys.exit("--mesh: one mesh per image")
         from PIL import Image
         from stages.artifacts import Job
-        from stages.registry import REGISTRY, Runtime, TextureParams, discover
+        from stages.registry import REGISTRY, Runtime, discover
         reg, runtime = discover(REGISTRY), Runtime()
         export = engine_module.Engine.export_glb      # the texturer's engine: patched on the class
     else:
@@ -250,11 +325,13 @@ def main():
     for index, image in enumerate(a.images):
         name = f"mesh{a.resolution}_{Path(a.mesh[index]).stem}" if a.mesh else f"{a.pipeline}_{Path(image).stem}"
         case = {"case": name, "image": Path(image).name, "pipeline": "mesh" if a.mesh else a.pipeline, "faces": a.faces,
-                "texture_size": a.texture_size, "remesh_project": a.project, "runs": {}}
+                "texture_size": a.texture_size, "remesh_project": a.project, "runs": {}, "sources": sources, "control": a.control}
         order = ("before", "after") if index % 2 == 0 else ("after", "before")
 
         def twice(*args, **kw):
             self_args, (hold, output) = args[:-2], args[-2:]
+            if kw.get("remesh_project", 0.0) != a.project:
+                raise RuntimeError("export did not receive the requested projection")
             saved = mesh_to_cpu(hold.pop())
             torch.cuda.empty_cache()
             used = None
@@ -262,12 +339,12 @@ def main():
                 STATE["mode"], STATE["rec"] = mode, {}
                 sync()
                 torch.cuda.reset_peak_memory_stats()
-                t = time.time()
+                t = time.perf_counter()
                 used = export(*self_args, [mesh_to_gpu(saved)], out / f"{name}_{mode}.glb", **kw)
                 sync()
                 rec = STATE["rec"]
-                rec["export_seconds"] = round(time.time() - t, 2)
-                rec["peak_allocated_mib"] = round(torch.cuda.max_memory_allocated() / 2**20)
+                rec["export_seconds"] = time.perf_counter() - t
+                rec["peak_allocated_mib"] = torch.cuda.max_memory_allocated() / 2**20
                 case["runs"][mode] = rec
                 torch.cuda.empty_cache()
             shutil.copy(out / f"{name}_after.glb", output)
@@ -279,15 +356,23 @@ def main():
                 job = Job.create(out / "jobs", Image.open(image), reg, runtime, name=name)
                 bg = job.run_background(reg.default("background").key)
                 shape = job.add_mesh(a.mesh[index])
-                params = TextureParams(seed=42, texture_size=a.texture_size, faces=a.faces,
-                                       extra={"resolution": a.resolution, "remesh": True})
-                job.run_texture("trellis2_mesh", params, shape=shape, background=bg)
+                folder = job.run_texture("trellis2_mesh", mesh_params(a), shape=shape, background=bg)
+                case["stages"] = json.loads((folder / "meta.json").read_text())["stages"]
             else:
                 engine.export_glb = twice
-                engine.generate(image, out / f"{name}_engine.glb", pipeline=a.pipeline, seed=42, steps=12,
+                report = engine.generate(image, out / f"{name}_engine.glb", pipeline=a.pipeline, seed=42, steps=12,
                                 texture_size=a.texture_size, decimation=a.faces, remove_hidden=True,
                                 remesh_project=a.project)
+                case["stages"] = report["stages"]
+                # Timer.phase resets peak counters at remesh entry. Include that phase in each export peak.
+                phases = [row for row in report["phases"] if row["phase"] == "remesh"]
+                for mode, phase in zip(order, phases, strict=True):
+                    rec = case["runs"][mode]
+                    rec["remesh"] = phase
+                    rec["peak_allocated_mib"] = max(rec["peak_allocated_mib"], phase["peak_alloc_gib"] * 1024)
         except Exception as e:
+            for rec in case["runs"].values():
+                rec.pop("mask", None)
             case["error"] = repr(e)
             results.append(case)
             print(f"{name}: ERROR {e!r}", flush=True)
@@ -297,17 +382,11 @@ def main():
         if mb is not None and mf is not None and b["visibility_input_md5"] == f["visibility_input_md5"]:
             case["newly_hidden"] = int((mf & ~mb).sum())
             case["no_longer_hidden"] = int((mb & ~mf).sum())
-        case["glb_equal"] = (out / f"{name}_before.glb").read_bytes() == (out / f"{name}_after.glb").read_bytes()
+        hashes = {mode: hashlib.sha256((out / f"{name}_{mode}.glb").read_bytes()).hexdigest() for mode in order}
+        case["glb_sha256"] = hashes
+        case["glb_equal"] = hashes["before"] == hashes["after"]
         case["metrics"] = compare_glbs(out / f"{name}_before.glb", out / f"{name}_after.glb")
-        m = case["metrics"]
-        checks = {"T1_iou": m["iou_min"] >= IOU_MIN, "T2_see_through": m["see_through_max"] <= SEE_THROUGH_MAX,
-                  "T2_no_new_openings": m["see_through_clusters_max"] == 0,
-                  "T3_dist_p99": m["dist_p99_voxels"] * VOXEL <= P99_MAX,
-                  "T4_time": f["export_seconds"] <= b["export_seconds"] + max(TIME_SLACK * b["export_seconds"],
-                                                                               TIME_SLACK_S),
-                  "T4_peak": (f["peak_allocated_mib"] - b["peak_allocated_mib"]) * 2**20 <= PEAK_SLACK}
-        if "projection" in f:
-            checks["projection_in_bounds"] = f["projection"]["faces_out_of_bounds"] == 0
+        checks = verdict(case, a.control)
         case["checks"] = checks
         case["pass"] = all(checks.values())
         results.append(case)

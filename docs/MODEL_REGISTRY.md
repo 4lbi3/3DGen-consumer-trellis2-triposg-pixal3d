@@ -70,7 +70,7 @@ def register(registry):
 - **GLB (stage 3 → post)**: binary glTF, PBR metallic-roughness. Texturers write the GLB in the frame of the mesh
   they were given; an uploaded mesh keeps its own scale and position.
 - **Params**: `ShapeParams(seed, steps, extra)` and `TextureParams(seed, steps, texture_size, faces, simplifier,
-  normal_map, remove_hidden, alpha_mask, extra)`. `extra` holds the model's own `Option`s by name; the UI renders
+  normal_map, remove_hidden, alpha_mask, extra, export_device="gpu")`. `extra` holds the model's own `Option`s by name; the UI renders
   them from the spec. Unknown names are an error (`options_with_defaults`).
 - **Recommended values**: `ModelSpec.recommended`, what the web UI sets when the model is chosen: `{"steps": 50}` for a
   generator, `TextureParams` fields for a texturer. Only values that were measured or already are the model's defaults. The

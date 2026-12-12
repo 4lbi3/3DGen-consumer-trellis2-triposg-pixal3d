@@ -213,7 +213,7 @@ def release_memory():
         _MALLOC_TRIM(0)
 
 
-def offload_models(pipe, *extra):
+def offload_models(pipe, *extra, failure=None):
     """Every model of a low_vram pipeline (and `extra` modules) back at rest, off the GPU. The upstream pipeline
     moves a model to the GPU before use and back after without try/finally: after an error while a model loads, runs
     or decodes (an out-of-memory error above all) its weights would otherwise stay on the GPU for every later job of
@@ -225,7 +225,14 @@ def offload_models(pipe, *extra):
     models = list(pipe.models.values()) + [pipe.image_cond_model, pipe.rembg_model] if pipe is not None else []
     for m in models + list(extra):
         if m is not None:
-            m.cpu()
+            try:
+                m.cpu()
+            except Exception as cleanup:
+                if failure is None:
+                    raise
+                # Preserve the job error and continue releasing the other modules.
+                failure.add_note(f"Could not offload {type(m).__name__}: {cleanup}")
+                traceback.clear_frames(cleanup.__traceback__)
     decoder = pipe.models.get("shape_slat_decoder") if pipe is not None else None
     if decoder is not None and getattr(decoder, "low_vram", False):
         decoder.low_vram = False
@@ -235,9 +242,22 @@ def recover_after_failure(pipe, exc, *extra):
     """After a failed job: the models at rest (offload_models), the locals of the frames that raised `exc` dropped
     (the job's GPU tensors would stay alive as long as the caller holds the exception), memory released. The
     traceback keeps its files and lines; only its local variables are gone."""
-    offload_models(pipe, *extra)
-    traceback.clear_frames(exc.__traceback__)
-    release_memory()
+    # An error in a finally block can keep an earlier traceback (including its activations)
+    # alive even with "raise ... from None". The two links can differ or form a cycle.
+    pending, seen = [exc], set()
+    while pending:
+        error = pending.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
+        traceback.clear_frames(error.__traceback__)
+        pending.extend((error.__cause__, error.__context__))
+    offload_models(pipe, *extra, failure=exc)
+    try:
+        release_memory()
+    except Exception as cleanup:
+        exc.add_note(f"Could not release memory: {cleanup}")
+        traceback.clear_frames(cleanup.__traceback__)
 
 
 # The crop of Trellis2ImageTo3DPipeline.preprocess_image (and Pixal3D's copy of it): the box of the pixels with
@@ -525,34 +545,9 @@ def model_snapshot(repo, local_only=True):
 
 
 def available_pipelines():
-    """Pipeline types whose checkpoints are all downloaded locally. A snapshot without pipeline.json (a download cut
-    before it) has none; one that cannot be read is removed, so that the plan of the next run fetches it again."""
-    try:
-        snap = Path(model_snapshot(MAIN_REPO))
-    except Exception:
-        return []
-    manifest = snap / "pipeline.json"
-    try:
-        models = json.loads(manifest.read_text(encoding="utf-8"))["args"]["models"]
-        if not all(isinstance(v, str) for v in models.values()):
-            raise TypeError("a model that is not a path")
-    except FileNotFoundError:
-        return []
-    except (ValueError, KeyError, TypeError, AttributeError) as e:     # ValueError: also JSON and UTF-8 errors
-        from model_weights import discard
-        discard(manifest)
-        print(f"{MAIN_REPO}: pipeline.json could not be read ({type(e).__name__}) and was removed; the web UI fetches "
-              "it again with the next run that needs TRELLIS.2", file=sys.stderr)
-        return []
-    except OSError as e:
-        print(f"{MAIN_REPO}: pipeline.json could not be read ({e.strerror})", file=sys.stderr)
-        return []
-    ok = []
-    for p in PIPELINES:
-        needed = [v for k, v in models.items() if k not in EXCLUDED[p] and v.startswith("ckpts/")]
-        if all((snap / f"{v}.safetensors").exists() for v in needed):
-            ok.append(p)
-    return ok
+    """Use the download plan's full dependency list, even on a read-only cache."""
+    from model_weights import missing, pipeline_keys
+    return [p for p in PIPELINES if not missing(pipeline_keys(p))]
 
 
 def absolute_models(models, root, path=Path):
@@ -578,7 +573,8 @@ def build_config(pipelines, low_vram, session, rembg):
     needed = [MAIN_REPO, "microsoft/TRELLIS-image-large",
               "facebook/dinov3-vitl16-pretrain-lvd1689m", REMBG[rembg]]
     snap = {r: model_snapshot(r) for r in needed}
-    config = json.loads((Path(snap[MAIN_REPO]) / "pipeline.json").read_text())
+    from model_weights import read_manifest
+    config = read_manifest(Path(snap[MAIN_REPO]) / "pipeline.json")
     models = config["args"]["models"]
     excluded = set.intersection(*(set(EXCLUDED[p]) for p in pipelines))
     for name in excluded:

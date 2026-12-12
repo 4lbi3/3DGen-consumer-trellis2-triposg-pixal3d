@@ -30,7 +30,6 @@ import downloads_ui
 import history_ui
 import staged_ui
 from engine import MESHOPT_MAX_FACES, ROOT, Engine, InputImageError, Timer, available_pipelines
-from model_weights import missing, pipeline_keys
 from stages.registry import export_backends
 
 TITLE = "TRELLIS.2 on consumer GPUs"
@@ -319,9 +318,8 @@ def main():
         os.environ["ATTN_BACKEND"] = os.environ["SPARSE_ATTN_BACKEND"] = args.attn
 
     offered = [p for p in PIPELINE_HELP if p in (args.pipelines or PIPELINE_HELP)]
-    # the complete ones are loaded now, the others when a run needs them (available_pipelines() alone does not look at
-    # DINOv3, BiRefNet and the structure decoder)
-    present = [p for p in available_pipelines() if not missing(pipeline_keys(p))]
+    # Load complete pipelines now, others when a run needs them.
+    present = available_pipelines()
     pipelines = [p for p in offered if p in present]
     out_root = Path(args.outputs)
     gallery_dirs = [Path(d) for d in (args.gallery or [ROOT / "outputs"])]

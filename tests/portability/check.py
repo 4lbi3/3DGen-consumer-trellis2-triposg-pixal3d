@@ -76,10 +76,7 @@ def fake_cache(base):
         snap.mkdir(parents=True)
         snaps[repo] = snap
     main = snaps[engine.MAIN_REPO]
-    (main / "pipeline.json").write_text(json.dumps({"name": "Trellis2ImageTo3DPipeline", "args": {
-        "models": MODELS, "image_cond_model": {"name": "DinoV3FeatureExtractor",
-                                               "args": {"model_name": "facebook/dinov3-vitl16-pretrain-lvd1689m"}},
-        "rembg_model": {"name": "BiRefNet", "args": {"model_name": "briaai/RMBG-2.0"}}}}))
+    shutil.copyfile(ROOT / "tests/downloads/pipeline.json", main / "pipeline.json")
     files = [main / f"{v}" for k, v in MODELS.items() if k != "sparse_structure_decoder"]
     files.append(snaps["microsoft/TRELLIS-image-large"] / "ckpts/ss_dec_conv3d_16l8_fp16")
     for f in files:
@@ -230,7 +227,7 @@ def fake_registry():
             pass
 
     reg = Registry()
-    req = Requirements(vram_gib=0, ram_gib=0)
+    req = Requirements(vram_gib=0, ram_gib=0, backends=frozenset({"cpu", "cuda", "rocm"}))
     for key, colors, default in (("red", [(255, 0, 0, 255), (128, 0, 0, 255)], True),
                                  ("blue", [(0, 0, 255, 255)], False)):
         reg.add(ModelSpec("background", key, key, lambda rt, c=colors: Background(c), req, default=default))
@@ -412,9 +409,9 @@ def _():
     def launch(self, *a, **kw):
         launched.append((self, [b.label for b in self.blocks.values() if isinstance(b, gradio.Tab)]))
         raise Launched()
-    real = app.Engine, app.available_pipelines, app.missing, gradio.Blocks.launch, sys.argv
+    real = app.Engine, app.available_pipelines, gradio.Blocks.launch, sys.argv
     app.Engine = lambda **kw: built.append(kw)
-    app.available_pipelines, app.missing = lambda: ["512"], lambda keys: []      # as if every weight were there
+    app.available_pipelines = lambda: ["512"]      # as if every weight were there
     gradio.Blocks.launch = launch
     sys.argv = ["app.py", "--outputs", str(TMP / "app"), "--staged-outputs", str(TMP / "staged"),
                 "--gallery", str(TMP / "app")]
@@ -425,7 +422,7 @@ def _():
             except Launched:
                 pass
     finally:
-        app.Engine, app.available_pipelines, app.missing, gradio.Blocks.launch, sys.argv = real
+        app.Engine, app.available_pipelines, gradio.Blocks.launch, sys.argv = real
     assert not built, built
     assert launched and {"Generate", "Staged", "History"} <= set(launched[0][1]), launched
     # History opens a result of the staged tab on this computer too (the jobs of the case above)

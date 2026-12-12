@@ -1,7 +1,7 @@
 """Recovery after a failed job on the GPU: live memory before the first job and after each recovery, and the next
 job's GLB.
 
-python tests/memory/oom_recovery_gpu.py IMAGE OUT_DIR [--pipeline 512] [--faults load,sampling,decode,export]
+python tests/memory/oom_recovery_gpu.py IMAGE OUT_DIR [--pipeline 512] [--faults load,sampling,decode,texture,export]
 
 One engine (weight streaming, the normal mode's settings), in one process:
   1. memory after loading, before the first job;
@@ -10,6 +10,8 @@ One engine (weight streaming, the normal mode's settings), in one process:
        load      the shape flow model's 2nd tensor read from its weights file fails (half materialized);
        sampling  the shape flow model fails at its 3rd forward pass (weights and activations on the GPU);
        decode    the shape decoder fails on entry (its weights on the GPU, the shape latent alive);
+       texture   the texture decoder fails with a chained OOM while the shape is parked; check the activation's
+                 lifetime and replay the shape latent through the standalone decoder on the same engine;
        export    o_voxel's to_glb fails on entry (the decoded mesh alive);
      memory is recorded while the exception is still held (as the web UI holds it while formatting the error)
      and after it is dropped; with every streamed model's state (loaded_on, tensors left off "meta");
@@ -25,6 +27,7 @@ import os
 import sys
 import time
 import traceback
+import weakref
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -127,6 +130,32 @@ class Fault:
                 return orig(*a, **k)
             model.forward = forward
             self.undo.append(lambda: model.__dict__.pop("forward", None))
+        elif kind == "texture":
+            shape = pipe.decode_shape_slat
+            decoder = pipe.models["tex_slat_decoder"]
+            self.activation = None
+
+            def remember_shape(slat, resolution):
+                self.shape = (slat.feats.cpu(), slat.coords.cpu(), resolution)
+                meshes, subs = shape(slat, resolution)
+                self.parked = all(m.vertices.device.type == m.faces.device.type == "cpu" for m in meshes)
+                return meshes, subs
+
+            def fail():
+                scratch = torch.empty(1 << 20, device=pipe.device)
+                self.activation = weakref.ref(scratch)
+                raise torch.OutOfMemoryError("injected: texture activation")
+
+            def forward(*a, **k):
+                try:
+                    fail()
+                except torch.OutOfMemoryError as cause:
+                    raise torch.OutOfMemoryError("injected: texture decode") from cause
+
+            pipe.decode_shape_slat = remember_shape
+            decoder.forward = forward
+            self.undo.append(lambda: setattr(pipe, "decode_shape_slat", shape))
+            self.undo.append(lambda: decoder.__dict__.pop("forward", None))
         elif kind == "export":
             import o_voxel
             orig = o_voxel.postprocess.to_glb
@@ -144,12 +173,29 @@ class Fault:
             f()
 
 
+@torch.no_grad()
+def replay_shape(eng, shape):
+    """Decode the same shape alone after a texture failure, before the next full job can reset the shim."""
+    import engine
+    from trellis2.modules.sparse import SparseTensor
+    feats, coords, resolution = shape
+    pipe = eng.pipe
+    timer = engine.Timer(False)
+    with timer("standalone_shape"):
+        slat = SparseTensor(feats=feats.to(pipe.device), coords=coords.to(pipe.device))
+        meshes, subs = pipe.decode_shape_slat(slat, resolution)
+        devices = [[str(m.vertices.device), str(m.faces.device)] for m in meshes]
+        expected = str(slat.feats.device)
+    return {**timer.rows[-1], "devices": devices, "expected": expected,
+            "ok": bool(devices) and all(pair == [expected, expected] for pair in devices)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image")
     ap.add_argument("out")
     ap.add_argument("--pipeline", default="512")
-    ap.add_argument("--faults", default="load,sampling,decode,export")
+    ap.add_argument("--faults", default="load,sampling,decode,texture,export")
     ap.add_argument("--steps", type=int, default=12)
     args = ap.parse_args()
     out = Path(args.out)
@@ -158,7 +204,8 @@ def main():
     import streaming_models
     assert Path(engine.__file__).resolve().parent == ROOT, engine.__file__
     assert Path(streaming_models.__file__).resolve().parent == ROOT / "shims", streaming_models.__file__
-    result = {"tree": str(ROOT), "pipeline": args.pipeline, "image": Path(args.image).name,
+    allocator_gib = torch.cuda.get_per_process_memory_fraction() * torch.cuda.get_device_properties(0).total_memory / GIB
+    result = {"allocator_limit_gib": round(allocator_gib, 3), "tree": str(ROOT), "pipeline": args.pipeline, "image": Path(args.image).name,
               "device": torch.cuda.get_device_name(0), "torch": torch.__version__, "rows": [], "faults": {}}
 
     def save():
@@ -173,7 +220,8 @@ def main():
     def job(name, seed):
         t = time.time()
         rep = eng.generate(args.image, out / f"{name}.glb", pipeline=args.pipeline, seed=seed, steps=args.steps)
-        return {"seconds": round(time.time() - t, 1), "md5": md5(out / f"{name}.glb"), "glb_bytes": rep["glb_bytes"]}
+        return {"seconds": round(time.time() - t, 1), "md5": md5(out / f"{name}.glb"), "glb_bytes": rep["glb_bytes"],
+                "stages": rep["stages"], "phases": rep["phases"], "attention": rep["attention"], "params": rep["params"]}
 
     result["R"] = job("R", 42)
     result["rows"].append(snapshot(eng, "after job R"))
@@ -186,20 +234,29 @@ def main():
             job(f"A_{kind}", 7)
             result["faults"][kind] = {"raised": False}
             ok = False
+            save()
+            continue
         except torch.OutOfMemoryError as e:
+            if not str(e).startswith("injected:"):
+                raise  # a real OOM cannot count as a successful injection
             held = snapshot(eng, f"{kind}: after the failure, exception held")
-            msg = traceback.format_exception_only(e)[-1].strip()
-            del e
-            fault.remove()
-            fault = None
-            dropped = snapshot(eng, f"{kind}: after the failure, exception dropped")
-            result["rows"] += [held, dropped]
-            result["faults"][kind] = {"raised": True, "error": msg, "seconds": round(time.time() - t, 1),
-                                      "streamed_left": dropped["streamed_left"]}
-            ok &= not held["streamed_left"] and not dropped["streamed_left"]
+            row = {"raised": True, "error": traceback.format_exception_only(e)[-1].strip(),
+                   "seconds": round(time.time() - t, 1)}
+            result["faults"][kind] = row
+            if kind == "texture":
+                row["parked"] = fault.parked
+                row["activation_freed"] = fault.activation is not None and fault.activation() is None
+                ok &= row["parked"] and row["activation_freed"]
         finally:
-            if fault is not None:
-                fault.remove()
+            fault.remove()
+        # The interpreter itself holds the exception until the except block ends.
+        dropped = snapshot(eng, f"{kind}: after the failure, exception dropped")
+        result["rows"] += [held, dropped]
+        row["streamed_left"] = dropped["streamed_left"]
+        ok &= not held["streamed_left"] and not dropped["streamed_left"]
+        if kind == "texture":
+            row["replay"] = replay_shape(eng, fault.shape)
+            ok &= row["replay"]["ok"]
         save()
     result["B"] = job("B", 42)
     result["rows"].append(snapshot(eng, "after job B"))

@@ -1,7 +1,7 @@
 """Decode saved latents (tests/tiling/dump_latents.py) with whole-object and tiled decoders, compare
 the outputs bitwise and report the GPU memory peak of each decoder.
 
-python tests/tiling/decode_check.py LATENTS.pt [--budgets 2e6,1e6] [--ref-off] [--save OUT.pt]
+python tests/tiling/decode_check.py LATENTS.pt [--budgets 2e6,1e6] [--verify] [--against REF.pt]
 
 For every budget it runs decode_shape_slat and decode_tex_slat with TRELLIS_DECODE_TILES=force and
 TRELLIS_DECODE_TILE_VOXELS=budget and compares vertices, faces, subdivisions, texture voxel coordinates
@@ -156,6 +156,8 @@ def check_args(a):
     err = []
     has_ref = (not a.no_off) or bool(a.against)
     budgets = [b for b in (a.budgets or "").split(",") if b]
+    if a.save_ref and a.verify:
+        err.append("--save-ref only saves a reference and cannot be combined with --verify")
     if a.save_ref and a.no_off:
         err.append("--save-ref saves the whole-object run: it cannot be combined with --no-off")
     if a.against and not Path(a.against).is_file():
@@ -182,6 +184,16 @@ def main():
     if err:
         ap.error("; ".join(err))
     import torch
+    other = None
+    if a.against:
+        try:
+            other = torch.load(a.against, map_location="cpu", weights_only=True)
+        except Exception as e:
+            ap.error(f"--against: cannot load {a.against}: {e}")
+        # Use the same schema checks as a real comparison, before loading latents or models.
+        errors = compare(other, other)
+        if errors:
+            ap.error(f"--against: invalid decoder output: {errors}")
     lat = torch.load(a.latents)
     from engine import Engine
     eng = Engine(pipelines=[a.pipeline or lat["pipeline"]])
@@ -200,7 +212,6 @@ def main():
         torch.save(ref, a.save_ref)
         return
     verdicts = []
-    other = torch.load(a.against) if a.against else None
     if other is not None and ref is not None:
         v, d = judge(ref, other=other)
         print(f"[off vs {os.path.basename(a.against)}] {'IDENTICAL' if v == 'identical' else d}", flush=True)
@@ -232,7 +243,8 @@ def main():
     print(f"[verdict] {report['verdict'].upper() if report['verdict'] != NOT_COMPARED else NOT_COMPARED}", flush=True)
     if a.json:
         Path(a.json).write_text(json.dumps(report, indent=1))
-    sys.exit(1 if report["verdict"] == "differs" else 0)
+    failed = report["verdict"] == "differs" or (a.verify and report["verdict"] != "identical")
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

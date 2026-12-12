@@ -1,7 +1,7 @@
 """The weights every model needs, as data (real sizes, pinned revisions, licenses), what is missing on this machine,
 and the one function that downloads them (web UI and download_models.py).
 
-No torch and no model code here: plan() is cheap (file sizes only, no network) and can run at every click.
+No torch and no model code here: plan() checks file sizes and the tiny pipeline manifest offline at every click.
 The sizes and SHA-256 were read from the pinned Hugging Face repositories; Pixal3D's converted files were measured.
 
 fetch() runs `python model_weights.py <keys>` as a child process. Only the child is online (HF_HUB_OFFLINE=0), so the
@@ -9,6 +9,7 @@ app stays offline; cancelling ends the child, and the memory of Pixal3D's conver
 there are kept and partial ones are resumed. The Hugging Face token is read by huggingface_hub itself, only in the
 child: this module never reads, prints or stores it.
 """
+import hashlib
 import json
 import os
 import queue
@@ -24,6 +25,8 @@ from models.pixal3d import weights as pixal3d_weights     # constants; it import
 
 ROOT = Path(__file__).resolve().parent
 MARGIN = 500_000_000                      # bytes left free on each disk after the download
+MANIFEST_SIZE = 4186
+MANIFEST_SHA256 = "222c359ab1ed9bc6735a640a34f95d47f8681b9bc4aaa101bfb80274676253c6"
 TRELLIS, IMAGE_LARGE = "microsoft/TRELLIS.2-4B", "microsoft/TRELLIS-image-large"
 DINO, BIREFNET, TRIPOSG = "facebook/dinov3-vitl16-pretrain-lvd1689m", "ZhengPeng7/BiRefNet", "VAST-AI/TripoSG"
 
@@ -55,6 +58,15 @@ def _size(path):
         return os.path.getsize(path)
     except OSError:
         return -1
+
+
+def read_manifest(path):
+    """The small pipeline.json at PINS[TRELLIS]. Check the bytes that the loader will actually use."""
+    with open(path, "rb") as f:
+        data = f.read(MANIFEST_SIZE + 1)
+    if hashlib.sha256(data).hexdigest() != MANIFEST_SHA256:
+        raise ValueError(f"{path} does not match {TRELLIS}@{PINS[TRELLIS]}. Download pipeline.json again.")
+    return json.loads(data)
 
 
 def discard(path):
@@ -143,27 +155,44 @@ class Item:
     def path(self, name):
         return self._folder() / "snapshots" / self.revision / name
 
+    def _valid(self, name, size, path):
+        if _size(path) != size:
+            return False
+        if self.repo == TRELLIS and name == "pipeline.json":
+            try:
+                read_manifest(path)
+            except (OSError, ValueError):
+                return False
+        return True
+
     def present(self):
-        return all(_size(self.path(name)) == size for name, size, _ in self.files)
+        return all(self._valid(name, size, self.path(name)) for name, size, _ in self.files)
+
+    @property
+    def repair_label(self):
+        """Identify a broken or partial checkpoint, without listing every file on a fresh install."""
+        files = [n for n, size, _ in self.files if not self._valid(n, size, self.path(n))]
+        if files and (len(files) < len(self.files) or any(os.path.lexists(self.path(n)) for n in files)):
+            return f"{self.name} ({', '.join(files)})"
+        return self.name
 
     def fetched_bytes(self):
         done = 0
         for name, size, sha in self.files:
-            local = _size(self.path(name))
-            if local == size:
+            if self._valid(name, size, self.path(name)):
                 done += size
-            elif sha and local < 0:       # a large file's blob is named by its SHA-256 (one of the wrong size is
-                                          # fetched again from zero)
+            elif sha and _size(self.path(name)) < 0:
+                # A large file's blob is named by its SHA-256. A damaged snapshot is fetched again from zero.
                 blob = self._folder() / "blobs" / sha
                 done += min(size, max(_size(blob), _size(f"{blob}.incomplete"), 0))
         return done
 
     def fetch(self, report):
-        """Each file not there with its size. One there with another size (truncated, damaged) is removed first and
-        fetched again; every file is checked against its size at the end, a large one also against its SHA-256."""
+        """Repair only on explicit download. Recheck size and manifest integrity after each attempt.
+        Newly downloaded large files also get a full SHA-256 check."""
         from huggingface_hub import hf_hub_download
         for name, size, sha in self.files:
-            if _size(self.path(name)) == size:
+            if self._valid(name, size, self.path(name)):
                 continue
             report("download", self, name)
             for force in (False, True):
@@ -171,13 +200,13 @@ class Item:
                     discard(self.path(name))
                 # force: a blob of the same name left elsewhere in the cache would be handed back again
                 path = hf_hub_download(self.repo, name, revision=self.revision, force_download=force)
-                if _size(path) == size:
+                if self._valid(name, size, path):
                     break
                 got = _size(path)
                 discard(path)
                 if force:
-                    raise DownloadError("other", f"{name} arrived with {got} bytes instead of {size} and was removed: "
-                                                 "try again")
+                    why = f"{got} bytes instead of {size}" if got != size else "wrong SHA-256"
+                    raise DownloadError("other", f"{name} arrived damaged ({why}) and was removed: try again")
             if sha:
                 report("check", self, name)
                 if pixal3d_weights.sha256(path) != sha:
@@ -275,7 +304,7 @@ CKPTS = {
 _OTHERS = (
     _ckpt("trellis2_shape_enc", "TRELLIS.2 shape encoder", "shape_enc_next_dc_f16c32_fp16", 653, 708797208,
           "f37c5ff5b983b68e9946060000f09bc131f3e84318a2c8b7430a81e4b4636c41"),
-    Item("trellis2_config", "TRELLIS.2 configuration", TRELLIS, (("pipeline.json", 4186, ""),), "MIT"),
+    Item("trellis2_config", "TRELLIS.2 configuration", TRELLIS, (("pipeline.json", MANIFEST_SIZE, ""),), "MIT"),
     _ckpt("trellis_ss_dec", "TRELLIS structure decoder", "ss_dec_conv3d_16l8_fp16", 245, 147591972,
           "1c76d4a40519aa2d711cc263a8404105231ac26db31d946bed48b84fee79009a", repo=IMAGE_LARGE),
     Item("dinov3", "DINOv3 image encoder", DINO, (
@@ -491,6 +520,8 @@ def _classify(error, item):
         return "gated", item.gate_help
     if any(getattr(e, "errno", None) == errno.ENOSPC or getattr(e, "winerror", None) == 112 for e in chain):
         return "disk", f"The disk is full while fetching {item.name}; free some space and start again: it resumes"
+    if any(isinstance(e, PermissionError) or getattr(e, "errno", None) == errno.EROFS for e in chain):
+        return "disk", f"Cannot write {item.name}. Check permissions or choose a writable cache and try again."
     # requests in huggingface_hub 0.x, httpx from 1.0: any of their errors without an HTTP answer is the connection (also
     # one that drops in the middle of a file: ChunkedEncodingError, RemoteProtocolError), or the server failing (5xx, 429)
     http = [e for e in chain if type(e).__module__.split(".")[0] in ("requests", "urllib3", "httpx", "httpcore")]
@@ -515,9 +546,9 @@ def _child(keys):
     threading.Thread(target=parent_gone, daemon=True).start()
     from filelock import FileLock, Timeout
     lock = hub_cache() / ".trellis2-download.lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
     item = ITEMS[keys[0]]
     try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(str(lock), timeout=0):
             for item in (ITEMS[k] for k in keys):
                 item.fetch(lambda phase, i, text: send(phase=phase, item=i.name, text=text))

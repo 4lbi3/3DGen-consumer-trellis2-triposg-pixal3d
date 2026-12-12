@@ -1,0 +1,54 @@
+name: Review regressions on CPU
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OMP_NUM_THREADS: "2"
+      HF_HUB_OFFLINE: "1"
+      GRADIO_ANALYTICS_ENABLED: "False"
+      ATTN_BACKEND: sdpa
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU dependencies and pinned upstream Python sources
+        run: |
+          python -m pip install torch==2.6.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r tests/review-cpu.txt
+          git clone -q https://github.com/microsoft/TRELLIS.2.git "$RUNNER_TEMP/trellis"
+          git -C "$RUNNER_TEMP/trellis" checkout -q 75fbf0183001ed9876c8dbb35de6b68552ee08bd
+          echo "PYTHONPATH=$RUNNER_TEMP/trellis" >> "$GITHUB_ENV"
+          python -c "import torch; assert torch.version.cuda is None and torch.version.hip is None"
+      - name: Record original fixture outcomes at 12ea520
+        run: |
+          mkdir "$RUNNER_TEMP/original"
+          git archive 12ea52001e44b858dfc7a0e1d72a665f19c34542 | tar -x -C "$RUNNER_TEMP/original"
+          cd "$RUNNER_TEMP/original"
+          export PYTHONPATH="$PWD/shims:$PYTHONPATH"
+          for test in tests/portability/check.py tests/stages/texture_needs_check.py tests/memory/oom_recovery_check.py; do
+            rc=0
+            python "$test" || rc=$?
+            echo "* Original $test exited $rc" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Require all updated fixtures and regression checks to pass
+        run: |
+          failed=0
+          export PYTHONPATH="$PWD/shims:$PYTHONPATH"
+          for test in tests/portability/check.py tests/stages/{texture_needs,job,history,export_device}_check.py \
+                      tests/memory/oom_recovery_check.py tests/downloads/repair_check.py \
+                      tests/{remesh,tiling}/compare_check.py tests/reproject/core_check.py; do
+            rc=0
+            python "$test" || rc=$?
+            echo "* Candidate $test exited $rc" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$rc" -ne 0 ]; then failed=1; fi
+          done
+          exit "$failed"

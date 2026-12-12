@@ -8,10 +8,14 @@ reference before loading anything, while --no-off alone still validates as a mea
 DECODE_CHECK=path points the check at another copy of decode_check.py (to see the old one fail).
 """
 import argparse
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
 import os
 import runpy
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -82,6 +86,47 @@ if "judge" in M:
 
     r = subprocess.run([sys.executable, str(SCRIPT), "/nonexistent/lat.pt", "--no-off", "--verify"], capture_output=True, text=True)
     ok &= check(r.returncode == 2 and "--verify" in r.stderr and "Traceback" not in r.stderr, f"CLI exits 2 before loading anything: rc={r.returncode}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "ref.pt"
+        cmd = [sys.executable, str(SCRIPT), str(Path(tmp) / "missing.pt"), "--verify"]
+        r = subprocess.run(cmd + ["--save-ref", str(path)], capture_output=True, text=True)
+        ok &= check(r.returncode == 2 and "--save-ref" in r.stderr and not path.exists()
+                    and "Traceback" not in r.stderr, "--verify --save-ref exits 2 without writing")
+        for invalid in (None, neg["missing field"]):
+            torch.save(invalid, path)
+            r = subprocess.run(cmd + ["--no-off", "--against", str(path)], capture_output=True, text=True)
+            ok &= check(r.returncode == 2 and "--against" in r.stderr and "Traceback" not in r.stderr,
+                        "invalid serialized reference exits 2 before latents or engine load")
+
+        # Run main with a stub decoder and real PyTorch serialization. A successful measure-only
+        # run is legitimate, but the same verdict with --verify is always an error.
+        def invoke(options, output, force_uncompared=False):
+            report = Path(tmp) / "report.json"
+            lat = Path(tmp) / "lat.pt"
+            torch.save({"pipeline": "512"}, lat)
+            fake = SimpleNamespace(Engine=lambda **kw: SimpleNamespace(pipe=None), STATS=[], PROFILE_MARKS=[])
+            mods = dict.fromkeys(("engine", "lean_decoder", "tiled_decoder"), fake)
+            overrides = {"run": lambda *args: (output, {})}
+            if force_uncompared:
+                overrides["judge"] = lambda *args: (NC, None)
+            argv = [str(SCRIPT), str(lat), "--no-off", "--budgets", "100", "--json", str(report), *options]
+            with patch.dict(sys.modules, mods), patch.dict(M["main"].__globals__, overrides), \
+                    patch.object(torch.cuda, "get_device_name", return_value="cpu"), patch.object(sys, "argv", argv), \
+                    patch.dict(os.environ):
+                try:
+                    M["main"]()
+                except SystemExit as exc:
+                    return exc.code, json.loads(report.read_text())["verdict"]
+                raise AssertionError("CLI skipped verdict")
+
+        torch.save(ref, path)
+        verify = ["--verify", "--against", str(path)]
+        ok &= check(invoke([], make()) == (0, NC), "--no-off alone measures")
+        ok &= check(invoke(verify, make()) == (0, "identical"), "verified identity exits 0")
+        ok &= check(invoke(verify, neg["+0 -> -0"]) == (1, "differs"), "verified mismatch exits 1")
+        ok &= check(invoke(verify, make(), True) == (1, NC), "uncompared verification exits 1")
 else:
-    print("(old script: no judge/check_args to test)")
+    ok = False
+    print("missing judge/check_args")
 sys.exit(0 if ok else 1)

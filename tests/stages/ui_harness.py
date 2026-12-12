@@ -28,6 +28,7 @@ import preview_glb  # noqa: E402
 import stages.registry  # noqa: E402
 
 # the GPU is hidden from this process; the UI is checked as on a machine that has one (the weights decide)
+stages.registry.current_backend = lambda: "cuda"  # simulate the build too on CPU-only PyTorch
 stages.registry.gpu_visible = lambda: (True, "")
 
 

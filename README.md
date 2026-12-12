@@ -176,7 +176,17 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
   Generate opens with its settings too: it kept no shape, so "Generate shape" makes it again from the photo, and then only
   the texture, for example, can be changed.
 
-The engine is loaded once with all downloaded pipeline types: with streaming, idle models take no RAM
+History restores the cut-out used for the texture, including for uploaded meshes. A saved reprojection can
+use a different cut-out. Its IoU and correlation thresholds, optical flow and face alignment are restored too.
+You can change the settings or choose a new cut-out. If MediaPipe is unavailable, uncheck face alignment
+before running a saved post that used landmarks.
+
+Startup, the download plan and Staged use the same list of dependencies. They check the pinned
+`pipeline.json` hash and the sizes of the required files, including checkpoint JSONs, without modifying
+the cache. A partial 1024 download leaves a complete 512 pipeline usable. A request to expand the engine
+checks for missing files before releasing the resident models. See the [regression checks](docs/REVIEW_DEC06.md).
+
+The engine is loaded once with all complete pipeline types. With streaming, idle models take no RAM
 (about 1 GiB for the whole idle app). The 3D viewer renders in the browser of whoever is looking, so
 the server does no preview rendering; gallery thumbnails are rendered on the CPU. One generation runs
 at a time; further requests wait in a queue. Jobs are saved in `outputs/app/<timestamp>/`
@@ -790,6 +800,9 @@ guarded (`patches/cumesh-06`): where it would flip a face or shrink it below 10%
 concave folds and across thin parts, the step of that face's vertices is halved, up to four times.
 That cuts flipped faces by about ten times (0.06% → 0.004% on the boots at 0.9) and leaves none
 collapsed.
+
+For an uploaded mesh, the Staged texturer also accepts `remesh_project` in its model options
+(default 0, range 0 to 1). The projection is disabled when remeshing is off.
 
 Use it with `--one-sided-remesh`. With the two-sided remesh both offset surfaces are pulled onto the
 same surface: 6–19% of the GLB lies on top of another layer and fewer faces are visible.

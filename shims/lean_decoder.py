@@ -442,13 +442,19 @@ def install_pipeline(pipe):
     orig_latent, orig_shape, orig_tex = pipe.decode_latent, pipe.decode_shape_slat, pipe.decode_tex_slat
     state = {}
 
+    def restore_meshes():
+        for m, device in state.pop("meshes", []):
+            m.vertices, m.faces = m.vertices.to(device), m.faces.to(device)
+
     def decode_latent(*args, **kwargs):
         state["active"] = True
         try:
-            return orig_latent(*args, **kwargs)
+            result = orig_latent(*args, **kwargs)
+            restore_meshes()  # also cover a successful path that skipped decode_tex_slat
+            return result
         finally:
-            for m, device in state.pop("meshes", []):
-                m.vertices, m.faces = m.vertices.to(device), m.faces.to(device)
+            # Failed jobs discard their parked meshes. A GPU copy here could mask the original
+            # OOM and leave "active" set, parking the next standalone shape on the CPU.
             state.clear()
 
     def decode_shape_slat(*args, **kwargs):
@@ -462,8 +468,7 @@ def install_pipeline(pipe):
 
     def decode_tex_slat(*args, **kwargs):
         ret = orig_tex(*args, **kwargs)
-        for m, device in state.pop("meshes", []):
-            m.vertices, m.faces = m.vertices.to(device), m.faces.to(device)
+        restore_meshes()
         return ret
 
     pipe.decode_latent, pipe.decode_shape_slat, pipe.decode_tex_slat = decode_latent, decode_shape_slat, decode_tex_slat

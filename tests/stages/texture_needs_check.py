@@ -8,7 +8,6 @@ before loading anything when the weights are not all there.
 
 Usage: python tests/stages/texture_needs_check.py      (CHECK_TRACEBACK=1 for the tracebacks)
 """
-import json
 from pathlib import Path
 
 from ui_harness import TMP, UI, Checks, artifact, write_glb
@@ -39,9 +38,8 @@ def put(keys):
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "wb") as f:
                 f.truncate(size)
-            if name == "pipeline.json":   # read by engine.available_pipelines()
-                config = {"args": {"models": {k: i.files[1][0][:-len(".safetensors")] for k, i in mw.CKPTS.items()}}}
-                path.write_text(json.dumps(config).ljust(size))
+            if name == "pipeline.json":
+                path.write_bytes((Path(__file__).resolve().parents[1] / "downloads" / name).read_bytes())
             made.append(path)
 
 

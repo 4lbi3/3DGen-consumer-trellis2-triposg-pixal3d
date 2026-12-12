@@ -3,7 +3,6 @@ the real sizes (no weights, no network). The whole web UI environment is importe
 
 Usage: source env.sh; python tests/downloads/ui_check.py
 """
-import json
 import os
 import sys
 import tempfile
@@ -34,9 +33,8 @@ def put(keys):
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "wb") as f:
                 f.truncate(size)
-            if name == "pipeline.json":   # read by engine.available_pipelines()
-                config = {"args": {"models": {k: i.files[1][0][:-len(".safetensors")] for k, i in mw.CKPTS.items()}}}
-                path.write_text(json.dumps(config).ljust(size))
+            if name == "pipeline.json":
+                path.write_bytes(Path(__file__).with_name(name).read_bytes())
 
 
 def asked(pipeline):

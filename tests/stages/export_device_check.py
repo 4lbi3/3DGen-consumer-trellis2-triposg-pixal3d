@@ -321,4 +321,13 @@ def texturers_export_on_the_device_chosen():
         assert gpu.get("bvh") is None and gpu.get("texture_fill", "gpu") == "gpu", f"{name} gpu: {gpu}"
 
 
+@check
+def mesh_passes_guarded_projection_to_export():
+    eng = Engine()
+    for remesh, expected in ((True, 1.0), (False, 0.0)):
+        params = TextureParams(extra={"resolution": 512, "remesh": remesh, "remesh_project": 1.0})
+        mesh(eng, params, ui.out / "projection.glb")
+        assert eng.calls[-1]["remesh_project"] == expected
+
+
 check.done()

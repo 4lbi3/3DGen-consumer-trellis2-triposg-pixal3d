@@ -129,8 +129,10 @@ class ModelSpec:
             return Status("unavailable", f"weights check failed: {type(e).__name__}: {e}")
         if not items:
             return Status("ready")
-        size = sum(i.download_bytes for i in items) / 1e9
-        return Status("download", f"weights not downloaded ({size:.1f} GB): {', '.join(i.name for i in items)}", items)
+        size = sum(i.download_bytes for i in items)
+        amount = f"{size / 1e9:.1f} GB" if size >= 5e7 else f"{size:,} bytes"
+        names = ", ".join(i.repair_label for i in items)
+        return Status("download", f"missing or damaged weights ({amount}): {names}", items)
 
     def check(self) -> tuple:
         """(ok, reason): ready to run now, weights included."""
@@ -158,9 +160,9 @@ class TextureParams:
     remove_hidden: bool = True            # drop the never-visible inner surface before simplifying
     alpha_mask: Optional[bool] = None     # remove transparent backdrops (alphaMode MASK, cutoff 0.1); None = the
                                           # shape model's export_defaults, else off
+    extra: dict = field(default_factory=dict)
     export_device: str = "gpu"            # "gpu" | "cpu": closest-point queries and texture fill of the export
                                           # (export_backends); "gpu" is what every texturer did before the choice
-    extra: dict = field(default_factory=dict)
 
 
 EXPORT_DEVICES = ("gpu", "cpu")
@@ -274,14 +276,24 @@ class Runtime:
         self.cache = {}                   # models may keep shared objects here (key: their module name)
 
     def engine(self, pipelines=None):
-        from engine import Engine, available_pipelines
+        # Background removal works with any loaded pipeline. Do not expand an engine implicitly.
+        if self._engine is not None and not pipelines:
+            return self._engine
+        from engine import Engine, available_pipelines, release_memory
+        from model_weights import missing, pipeline_keys
         wanted = list(pipelines or available_pipelines())
-        if self._engine is None or not set(wanted) <= set(self._engine.pipelines):
-            have = list(self._engine.pipelines) if self._engine is not None else []
-            order = ["512", "1024", "1024_cascade"]
-            union = sorted(set(have) | set(wanted), key=order.index)
+        if not wanted:
+            raise FileNotFoundError("No complete TRELLIS.2 pipeline. Download or repair one before running.")
+        have = list(self._engine.pipelines) if self._engine is not None else []
+        order = ["512", "1024", "1024_cascade"]
+        union = sorted(set(have) | set(wanted), key=order.index)
+        rebuild = not set(wanted) <= set(have)
+        # Preflight the entire replacement before freeing the resident engine. Never hold two engines.
+        absent = missing(k for p in (union if rebuild else wanted) for k in pipeline_keys(p))
+        if absent:
+            raise FileNotFoundError("Download or repair " + ", ".join(i.repair_label for i in absent))
+        if rebuild:
             self._engine = None
-            from engine import release_memory
             release_memory()
             self._engine = Engine(pipelines=union, stream=self.stream, verbose=self.verbose)
         return self._engine

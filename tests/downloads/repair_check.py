@@ -3,7 +3,7 @@ and the download repairs it. No GPU, no weights: sparse files with the real size
 in for Hugging Face (the real download child, the real huggingface_hub).
 
 Cases: empty cache; snapshot without pipeline.json (a download cut before it); pipeline.json truncated to one byte;
-pipeline.json of the right size but not JSON; a small file of a checkpoint truncated; a large file of the wrong size;
+same-size invalid or altered manifest, read-only cache, mixed 512/1024 cache; a small file of a checkpoint truncated; a large file of the wrong size;
 a valid cache. Each repair must fetch only the damaged file, keep the others as they are and end in the same state as a
 clean installation.
 
@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import traceback
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,8 +41,7 @@ from download_models import PIPELINES
 
 CONFIG = mw.ITEMS["trellis2_config"]
 MANIFEST_SIZE = CONFIG.files[0][1]
-MANIFEST = json.dumps({"name": "Trellis2ImageTo3DPipeline", "args": {"models": {
-    k: i.files[1][0][:-len(".safetensors")] for k, i in mw.CKPTS.items()}}}).ljust(MANIFEST_SIZE).encode()
+MANIFEST = Path(__file__).with_name("pipeline.json").read_bytes()
 assert len(MANIFEST) == MANIFEST_SIZE
 # a small "large" file with a known SHA-256: the large-file path of Item.fetch on a few bytes
 BIG = bytes(range(256)) * 40
@@ -302,19 +302,141 @@ def _():
     assert ready_state() == CLEAN
 
 
+@case("same-size valid JSON with an empty model list or a renamed decoder: no pipeline, repair only pipeline.json")
+def _():
+    doc = json.loads(MANIFEST)
+    doc["args"]["models"] = {}
+    for bad in (json.dumps(doc).ljust(MANIFEST_SIZE).encode(),
+                MANIFEST.replace(b"shape_slat_decoder", b"shape_slat_decodeX"),
+                MANIFEST.replace(b"shape_dec_next", b"shape_dec_nexX")):
+        reset()
+        assert len(bad) == MANIFEST_SIZE and bad != MANIFEST
+        put_file(CONFIG, "pipeline.json", bad)
+        assert not engine.available_pipelines() and not start_app()
+        assert CONFIG.download_bytes == MANIFEST_SIZE
+        assert all(mw.missing(mw.pipeline_keys(p)) == [CONFIG] for p in PIPELINES)
+        assert CONFIG.path("pipeline.json").read_bytes() == bad
+        kind, sent = fetch([CONFIG])
+        assert kind is None and {name for _, _, name in sent} == {"pipeline.json"}, (kind, sent)
+        assert ready_state() == CLEAN
+
+
+@case("read-only cache: startup and planning never try to delete a damaged manifest")
+def _():
+    reset()
+    put_file(CONFIG, "pipeline.json", b"{")
+    with patch.object(mw, "discard", side_effect=PermissionError("read only")) as discard:
+        assert not engine.available_pipelines() and not start_app()
+        assert mw.missing(mw.pipeline_keys("512")) == [CONFIG]
+        discard.assert_not_called()
+        try:
+            CONFIG.fetch(lambda *a: None)
+            raise AssertionError("an explicit repair should report a read-only cache")
+        except PermissionError as exc:
+            kind, message = mw._classify(exc, CONFIG)
+            assert kind == "disk" and "writable cache" in message
+    assert CONFIG.path("pipeline.json").read_bytes() == b"{"
+
+
+@case("Background, Shape 512, incomplete 1024, Shape 512, repair and expand with one engine at a time")
+def _():
+    import weakref
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    from PIL import Image
+    from trellis2.pipelines.base import Pipeline
+    from stages.registry import Registry, Runtime, ShapeParams, discover
+    from stages.trellis2 import BiRefNetRemover, Trellis2Shape
+    from downloads_ui import describe
+
+    reset()
+    item = mw.CKPTS["shape_slat_flow_model_1024"]
+    small = item.files[0][0]
+    item.path(small).unlink()
+    assert engine.available_pipelines() == ["512"]
+    initial = start_app()
+    assert initial == ["512"]
+    reg = discover(Registry())
+    assert mw.plan([reg.get("background", "birefnet")]).ready
+    plan = mw.plan([reg.get("shape", "trellis2_1024")])
+    assert plan.missing == [item] and plan.download_bytes == item.files[0][1]
+    assert small in describe(plan)
+
+    live, builds = weakref.WeakSet(), []
+
+    def load(path):
+        for ext in (".json", ".safetensors"):
+            if not Path(path + ext).is_file():
+                raise FileNotFoundError(path + ext)
+        return torch.nn.Identity()
+
+    class TestEngine:
+        def __init__(self, pipelines, **kwargs):
+            assert not live, "a second engine allocated while the old one was still resident"
+            live.add(self)
+            self.pipelines = list(pipelines)
+            builds.append(self.pipelines)
+            _, path = engine.build_config(pipelines, False, Path(tmp.name) / "session", "birefnet")
+            with patch("trellis2.models.from_pretrained", load):
+                pipe = Pipeline.from_pretrained(*engine.pipeline_location(path))
+            self.pipe = pipe
+            pipe.low_vram = False
+            pipe.rembg_model = lambda im: im.convert("RGBA")
+            pipe.preprocess_image = lambda im: im
+            pipe.get_cond = lambda *a: {"cond": torch.zeros(1)}
+            pipe.sample_sparse_structure = lambda *a: torch.zeros(1, 4)
+            pipe.sample_shape_slat = lambda *a: SimpleNamespace(coords=a[2], feats=torch.ones(1))
+            mesh = SimpleNamespace(vertices=torch.eye(3), faces=torch.tensor([[0, 1, 2]]), fill_holes=lambda: None)
+            pipe.decode_shape_slat = lambda *a: ([mesh], None)
+
+    ctx = SimpleNamespace(stage=lambda name: nullcontext(), progress=lambda *a: None)
+    rt = Runtime()
+    with patch.object(engine, "Engine", TestEngine):
+        rt.set_engine(TestEngine(initial))
+        rgba = BiRefNetRemover(rt).remove(Image.new("RGB", (16, 16)), ctx)
+        shape = Trellis2Shape(rt, "512")
+        first = shape.generate(rgba, ShapeParams(), ctx)
+        try:
+            Trellis2Shape(rt, "1024").generate(rgba, ShapeParams(), ctx)
+            raise AssertionError("an incomplete 1024 pipeline was admitted")
+        except FileNotFoundError as e:
+            assert small in str(e), e
+        assert rt.current_engine() in live and builds == [["512"]]
+        second = shape.generate(rgba, ShapeParams(), ctx)
+        assert first.info == second.info and len(first.mesh.faces) == len(second.mesh.faces) == 1
+        kind, sent = fetch([item])
+        assert kind is None and {name for _, _, name in sent} == {small}, (kind, sent)
+        assert ready_state() == CLEAN
+        # Even with more now available, Background never expands the resident engine.
+        assert rt.engine().pipelines == ["512"]
+        assert Trellis2Shape(rt, "1024").generate(rgba, ShapeParams(), ctx).info["resolution"] == 1024
+        assert builds == [["512"], ["512", "1024"]] and len(live) == 1
+
+
 @case("a checkpoint's small config truncated: only it is fetched again, its large file is kept")
 def _():
     reset()
     item = mw.CKPTS["shape_slat_flow_model_512"]
     small, large = item.files[0][0], item.files[1][0]
     put_file(item, small, b"{")
-    assert not item.present() and "512" not in [p for p in engine.available_pipelines()
-                                                if not mw.missing(mw.pipeline_keys(p))]
+    assert not item.present() and "512" not in engine.available_pipelines()
     before = state()
     kind, sent = fetch([item])
     assert kind is None and {name for _, _, name in sent} == {small}, (kind, sent)
     assert item.present() and state()[(item.key, large)] == before[(item.key, large)]
     assert ready_state() == CLEAN
+
+
+@case("a shared dependency is missing: startup, inventory and download agree across all pipelines")
+def _():
+    reset()
+    item = mw.ITEMS["dinov3"]
+    small = "preprocessor_config.json"
+    item.path(small).unlink()
+    assert not engine.available_pipelines() and not start_app()
+    assert all(mw.missing(mw.pipeline_keys(p)) == [item] for p in PIPELINES)
+    assert small in item.repair_label
 
 
 @case("a large file of the wrong size: fetched again and checked against its SHA-256")

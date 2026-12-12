@@ -3,7 +3,7 @@ to decode, and whether the next job in the same process is right.
 
 python tests/memory/oom_recovery_check.py
 
-No GPU is used (the GPU is hidden before torch is imported). Two parts:
+No GPU is used (the GPU is hidden before torch is imported). Three parts:
 
 1. shims/streaming_models.py: a streamed module whose second tensor fails to load (an out-of-memory error from the
    file read) must be left at rest: every streamed tensor on "meta", the tensors not in the file on the CPU,
@@ -14,6 +14,8 @@ No GPU is used (the GPU is hidden before torch is imported). Two parts:
    try/finally). Job A fails at a given point (loading a model, sampling, decoding, export, background removal);
    then every model must be at rest, the decoder's low_vram flag reset, the timing wrappers removed; job B in the
    same process must give the same output and report as on a fresh engine.
+3. The lean decoder on a low-vram pipeline that parks meshes during texture decode. Device transfers are
+   simulated, the activations held by the nested exceptions are real tensors.
 
 Exit status 0 when every check passes.
 """
@@ -100,7 +102,8 @@ class FakeOpen:
         if FakeOpen.fail_at is not None and len(FakeOpen.reads) == FakeOpen.fail_at:
             raise oom(f"reading {key}")
         t = FakeOpen.data[key]
-        return t.clone() if self.device == "cpu" else t.to(self.device)
+        # Construct the fake directly: copying a real CPU tensor to CUDA can initialize the driver.
+        return t.clone() if self.device == "cpu" else torch.empty_like(t, device=self.device)
 
 
 REAL_SAFE_OPEN = streaming_models.safe_open
@@ -113,7 +116,7 @@ def move_resident_fake(self, device):
         for slots, is_param in ((mod._parameters, True), (mod._buffers, False)):
             for attr, t in list(slots.items()):
                 if t is not None and not t.is_meta and t.device != device:
-                    streaming_models._set(mod, attr, t.to(device), is_param)
+                    streaming_models._set(mod, attr, torch.empty_like(t, device=device), is_param)
 
 
 def streamed_state(m):
@@ -486,6 +489,23 @@ def staged_checks():
 
     FAULT.clear()
     ref_v, ref_feats = shape_job(fake_engine(), 7)
+    # Cleanup itself can fail before the faulted module has been visited.
+    from unittest.mock import patch
+    eng = fake_engine()
+    FAULT.update(load="image_cond_model")
+    first = eng.pipe.models["sparse_structure_flow_model"]
+    with patch.object(first, "cpu", side_effect=oom("offload")) as cleanup:
+        try:
+            shape_job(eng, 3)
+            check(False, "job A raises")
+        except torch.OutOfMemoryError as exc:
+            check("loading image_cond_model" in str(exc), "offload failure preserves the original error")
+            check("offload" in str(getattr(exc, "__notes__", ())), "secondary failure is reported")
+        check(cleanup.call_count == 1, "failed cleanup is not repeated")
+    FAULT.clear()
+    check(not rest_problems(eng.pipe), "cleanup continues after the failing module")
+    v, feats = shape_job(eng, 7)
+    check(np.array_equal(v, ref_v) and torch.equal(feats, ref_feats), "job after a cleanup error")
     for label, fault in STAGED_FAULTS:
         print(f" job A fails at {label}")
         eng = fake_engine()
@@ -504,11 +524,97 @@ def staged_checks():
         check(not rest_problems(eng.pipe), "every model at rest after job B")
 
 
+class TaggedTensor:
+    """Track transfers without requiring a CUDA build."""
+    def __init__(self, pipe, device):
+        self.pipe, self.device = pipe, device
+
+    def cpu(self):
+        return TaggedTensor(self.pipe, torch.device("cpu"))
+
+    def to(self, device):
+        self.pipe.restores += 1
+        if self.pipe.fail_restore:
+            raise oom("restoring mesh")
+        return TaggedTensor(self.pipe, device)
+
+
+class ParkedMeshPipe(FakePipe):
+    def __init__(self):
+        import lean_decoder
+        super().__init__()
+        self.fail_decode = self.fail_restore = False
+        self.restores = 0
+        self.activations = []
+        lean_decoder.install_pipeline(self)
+
+    def decode_shape_slat(self):
+        return [types.SimpleNamespace(vertices=TaggedTensor(self, self.device),
+                                      faces=TaggedTensor(self, self.device))], None
+
+    def decode_latent(self):
+        meshes, subs = self.decode_shape_slat()
+        self.decode_tex_slat(meshes[0])
+        return meshes[0]
+
+    def _fail(self, label):
+        activation = torch.zeros(64)
+        self.activations.append(weakref.ref(activation))
+        raise oom(label)
+
+    def decode_tex_slat(self, mesh):
+        check(mesh.vertices.device.type == mesh.faces.device.type == "cpu", "mesh parked during texture")
+        if self.fail_decode:
+            # Exercise both links: the explicit cause and the implicit cleanup context differ.
+            try:
+                self._fail("texture")
+            except torch.OutOfMemoryError as primary:
+                try:
+                    self._fail("texture cleanup")
+                except torch.OutOfMemoryError:
+                    raise oom("texture decode") from primary
+
+
+def parked_mesh_checks():
+    print("4. low-vram decode: failed texture or transfer, then standalone Shape on the same pipeline")
+
+    def devices(mesh):
+        return mesh.vertices.device, mesh.faces.device
+
+    fresh = devices(ParkedMeshPipe().decode_shape_slat()[0][0])
+    check(fresh == (DEVICE, DEVICE), "a fresh standalone shape stays on the device")
+    for fail_decode in (True, False):
+        pipe = ParkedMeshPipe()
+        pipe.fail_restore = True
+        pipe.fail_decode = fail_decode
+        try:
+            pipe.decode_latent()
+            check(False, "the injected failure reaches the caller")
+        except torch.OutOfMemoryError as exc:
+            engine.recover_after_failure(pipe, exc)
+            if fail_decode:
+                check(str(exc) == str(oom("texture decode")) and str(exc.__cause__) == str(oom("texture")),
+                      "the texture error and its original cause are preserved")
+                check(pipe.restores == 0, "no doomed GPU restore after a failed texture")
+                check(len(pipe.activations) == 2 and all(ref() is None for ref in pipe.activations),
+                      "activation tensors released with the cause and context still held")
+            else:
+                check(str(exc) == str(oom("restoring mesh")) and pipe.restores == 1,
+                      "a failure restoring a valid texture is reported once")
+            check(devices(pipe.decode_shape_slat()[0][0]) == fresh,
+                  "job B: standalone shape on the same device as a fresh pipeline")
+        pipe.fail_decode = pipe.fail_restore = False
+        pipe.restores = 0
+        check(devices(pipe.decode_latent()) == fresh and pipe.restores == 2,
+              "successful texture restores vertices and faces exactly once")
+
+
 def main():
     streamed_module_checks()
     with tempfile.TemporaryDirectory() as tmp:
         engine_checks(tmp)
     staged_checks()
+    parked_mesh_checks()
     print(f"\n{'FAILED: ' + str(len(FAILURES)) + ' check(s)' if FAILURES else 'all checks passed'}")
     return 1 if FAILURES else 0
 

@@ -158,7 +158,7 @@ def offload(pipe, *extra):
 
 def recover(pipe, exc, *extra):
     """After a failed stage: models at rest, the failed frames' tensors dropped, memory released
-    (engine.recover_after_failure). The stages still offload in `finally` on success, as before."""
+    (engine.recover_after_failure). On success the stage offloads directly."""
     from engine import recover_after_failure
     recover_after_failure(pipe, exc, *extra)
 
@@ -174,12 +174,12 @@ class BiRefNetRemover:
         pipe = self.runtime.engine().pipe
         try:
             with torch.no_grad(), ctx.stage("background"):
-                return cutout(pipe, image)
+                result = cutout(pipe, image)
         except BaseException as e:
             recover(pipe, e)
             raise
-        finally:
-            offload(pipe)
+        offload(pipe)
+        return result
 
     def unload(self):
         pass
@@ -213,12 +213,12 @@ class BiRefNetFP32Remover:
         model = self._load()
         try:
             with torch.no_grad(), ctx.stage("background"):
-                return cutout(types.SimpleNamespace(low_vram=True, device="cuda", rembg_model=model), image)
+                result = cutout(types.SimpleNamespace(low_vram=True, device="cuda", rembg_model=model), image)
         except BaseException as e:
             recover(None, e, model)
             raise
-        finally:
-            model.cpu()
+        model.cpu()
+        return result
 
     def unload(self):
         self.model = None
@@ -233,12 +233,12 @@ class Trellis2Shape:
         check_cutout(rgba)          # before loading the models: the same refusals as the normal mode
         pipe = self.runtime.engine([self.pipeline]).pipe
         try:
-            return self._generate(rgba, params, ctx)
+            result = self._generate(rgba, params, ctx)
         except BaseException as e:
             recover(pipe, e)
             raise
-        finally:
-            offload(pipe)
+        offload(pipe)
+        return result
 
     def _generate(self, rgba, params, ctx):
         import torch
@@ -295,12 +295,12 @@ class Trellis2NativeTexturer:
 
     def texture(self, mesh, rgba, params, output, ctx, state=None):
         try:
-            return self._texture(mesh, rgba, params, output, ctx, state)
+            result = self._texture(mesh, rgba, params, output, ctx, state)
         except BaseException as e:
             recover(getattr(self.runtime.current_engine(), 'pipe', None), e)
             raise
-        finally:
-            offload(getattr(self.runtime.current_engine(), 'pipe', None))
+        offload(getattr(self.runtime.current_engine(), 'pipe', None))
+        return result
 
     def _texture(self, mesh, rgba, params, output, ctx, state=None):
         import torch
@@ -393,12 +393,12 @@ class Trellis2MeshTexturer:
         from engine import check_cutout
         check_cutout(rgba)          # its conditioning crops the cut-out as the shape models do
         try:
-            return self._texture(mesh, rgba, params, output, ctx, state)
+            result = self._texture(mesh, rgba, params, output, ctx, state)
         except BaseException as e:
             recover(getattr(self.runtime.current_engine(), 'pipe', None), e, self.encoder)
             raise
-        finally:
-            offload(getattr(self.runtime.current_engine(), 'pipe', None), self.encoder)
+        offload(getattr(self.runtime.current_engine(), 'pipe', None), self.encoder)
+        return result
 
     def _texture(self, mesh, rgba, params, output, ctx, state=None):
         import numpy as np
@@ -407,6 +407,9 @@ class Trellis2MeshTexturer:
         from trellis2.representations import MeshWithVoxel
         spec = _SPECS["texture", "trellis2_mesh"]
         opts = options_with_defaults(spec, params.extra)
+        project = float(opts["remesh_project"]) if opts["remesh"] else 0.0
+        if not 0 <= project <= 1:
+            raise ValueError("remesh_project must be between 0 and 1")
         R = int(opts["resolution"])
         choices = tex_pipelines(R)
         if not choices:
@@ -451,9 +454,11 @@ class Trellis2MeshTexturer:
             ctx.progress(0.7, "Exporting the GLB")
             with ctx.stage("export_glb"), plain_segments_where_paged():
                 used = engine.export_glb([out], output, remesh=bool(opts["remesh"]), transform=back,
+                                         remesh_project=project,
                                          **_export_kwargs(params))
         return TextureResult(glb=output, info={"seed": params.seed, "steps": steps, "resolution": R,
-                                               "remesh": bool(opts["remesh"]), "input_faces": int(len(f)),
+                                               "remesh": bool(opts["remesh"]), "remesh_project": project,
+                                               "input_faces": int(len(f)),
                                                **_used(used)})
 
     def unload(self):
@@ -541,7 +546,9 @@ def register(registry):
                         info="1024 needs the 1024 or 1024_cascade checkpoints"),
                  Option("remesh", True, "Remesh before simplifying",
                         info="On: the normal mode's export (closed surface, meshoptimizer at low budgets, hidden faces "
-                             "dropped). Off: keep the given surface and only simplify it.")),
+                             "dropped). Off: keep the given surface and only simplify it."),
+                 Option("remesh_project", 0.0, "Projection onto the original surface", minimum=0.0, maximum=1.0,
+                        info="Fraction of the guarded projection step when remeshing. Zero disables projection.")),
         accepts_external_mesh=True, recommended={**RECOMMENDED, "faces": 200_000},     # as measured (README)
         description="Encodes the mesh with TRELLIS.2's shape encoder and samples a texture on it.",
         needs=_mesh_texture))

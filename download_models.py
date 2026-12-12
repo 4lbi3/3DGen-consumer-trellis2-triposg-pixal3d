@@ -60,8 +60,12 @@ def main():
     if args.pixal3d:
         keys += mw.PIXAL3D_KEYS
     plan = mw.plan_items(mw.missing(keys))
+
+    def amount(n):
+        return f"{n / 1e9:.2f} GB" if n >= 5_000_000 else f"{n:,} bytes"
+
     for item in plan.missing:
-        print(f"{item.name}: {item.download_bytes / 1e9:.2f} GB to download, {item.disk_bytes / 1e9:.2f} GB on disk, "
+        print(f"{item.repair_label}: {amount(item.download_bytes)} to download, {amount(item.disk_bytes)} on disk, "
               f"license {item.license}{' (gated)' if item.gated else ''} [{item.source}]")
     for path, required, free in plan.disks:
         print(f"{path}: {required / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free")
@@ -71,7 +75,7 @@ def main():
             percent = 100 * p.done_bytes // max(1, p.total_bytes)
             if (p.phase, p.text, percent) != shown:
                 shown = (p.phase, p.text, percent)
-                print(f"{p.phase} {p.item} {p.text}: {p.done_bytes / 1e9:.2f} / {p.total_bytes / 1e9:.2f} GB, {percent}%",
+                print(f"{p.phase} {p.item} {p.text}: {amount(p.done_bytes)} / {amount(p.total_bytes)}, {percent}%",
                       flush=True)
     except mw.DownloadError as e:
         raise SystemExit(f"{e.kind}: {e}")
