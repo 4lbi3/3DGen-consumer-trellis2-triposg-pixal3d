@@ -178,13 +178,17 @@ class Pixal3DTexturer:
     def texture(self, mesh, rgba, params, output, ctx, state=None):
         if not state or state.get("format") != STATE_FORMAT:
             raise ValueError("the pixal3d texturer needs a Pixal3D shape (use trellis2_mesh for other meshes)")
+        new_cutout = rgba if getattr(ctx, "texture_background_changed", False) else None
+        if new_cutout is not None:
+            from engine import check_cutout
+            check_cutout(new_cutout)
         eng = shared_engine(self.runtime)
         try:
-            return self._texture(eng, params, output, ctx, state)
+            return self._texture(eng, params, output, ctx, state, new_cutout)
         finally:
             offload(eng)
 
-    def _texture(self, eng, params, output, ctx, state):
+    def _texture(self, eng, params, output, ctx, state, new_cutout=None):
         import torch
         from PIL import Image
         from engine import plain_segments_where_paged
@@ -193,6 +197,12 @@ class Pixal3DTexturer:
         view = state["views"][0]
         sampler = {"steps": params.steps or state["steps"]}
         with torch.no_grad():
+            # The camera and grid belong to the geometry. Only the image features change.
+            if new_cutout is None:
+                image = Image.fromarray(view["image"])
+            else:
+                with ctx.stage("preprocess"):
+                    image = pipe.preprocess_image(new_cutout)
             slat = SparseTensor(feats=state["feats"].to(pipe.device), coords=state["coords"].to(pipe.device))
             if params.seed == state["seed"]:
                 torch.set_rng_state(state["rng_state"])
@@ -200,7 +210,7 @@ class Pixal3DTexturer:
                 torch.manual_seed(params.seed)
             ctx.progress(0.05, "Sampling the texture")
             with ctx.stage("texture"):
-                tex = pipe.run_texture(slat, state["grid"], Image.fromarray(view["image"]), view["camera"], sampler)
+                tex = pipe.run_texture(slat, state["grid"], image, view["camera"], sampler)
             ctx.progress(0.5, "Decoding")
             with ctx.stage("decode"):
                 out = pipe.decode_latent(slat, tex, state["resolution"])

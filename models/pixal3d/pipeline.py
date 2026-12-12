@@ -187,7 +187,7 @@ class Pixal3DPipeline(Trellis2ImageTo3DPipeline):
 
     @torch.no_grad()
     def run_texture(self, shape_slat, grid, image, camera, tex_slat_sampler_params={}):
-        """Stage 4 (texture latent) for a shape latent from run_shape, same image and camera."""
+        """Stage 4 (texture latent) for a shape latent from run_shape, using its camera and a preprocessed image."""
         self.conditioner.set_image(image)
         cond = self._cond("tex_1024", shape_slat.coords, camera, grid=grid)
         tex_slat = self.sample_tex_slat(cond, self.models["tex_slat_flow_model_1024"], shape_slat,

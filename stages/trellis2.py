@@ -309,13 +309,24 @@ class Trellis2NativeTexturer:
         if not state or state.get("format") != STATE_FORMAT:
             raise ValueError("the native TRELLIS.2 texturer needs a TRELLIS.2 shape (use trellis2_mesh for other meshes)")
         pipeline, res = state["pipeline"], state["resolution"]
+        changed = getattr(ctx, "texture_background_changed", False)
+        if changed:
+            from engine import check_cutout
+            check_cutout(rgba)
         engine = self.runtime.engine([pipeline])
         pipe = engine.pipe
         sampler = {"steps": params.steps or state["steps"]}
         with torch.no_grad():
+            if changed:
+                with ctx.stage("preprocess"):
+                    image = pipe.preprocess_image(rgba)
+                with ctx.stage("cond"):
+                    # Match sample_shape even when the cascade reduced the geometry resolution.
+                    cond = pipe.get_cond([image], 512 if pipeline == "512" else 1024)
+            else:
+                cond = state["tex_cond"].to(pipe.device)
+                cond = {"cond": cond, "neg_cond": torch.zeros_like(cond)}
             slat = SparseTensor(feats=state["feats"].to(pipe.device), coords=state["coords"].to(pipe.device))
-            cond = state["tex_cond"].to(pipe.device)
-            cond = {"cond": cond, "neg_cond": torch.zeros_like(cond)}
             if params.seed == state["seed"]:
                 torch.set_rng_state(state["rng_state"])
             else:

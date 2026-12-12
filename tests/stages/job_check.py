@@ -9,15 +9,18 @@ Usage: python tests/stages/job_check.py      (CHECK_TRACEBACK=1 for the tracebac
 import json
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ui_harness import UI, Checks, artifact, select, value, write_glb
 
 import gradio as gr
+import numpy as np
+import torch
 from PIL import Image
 
 from stages.artifacts import Job, read_meta
-from stages.registry import ShapeResult, Status, TextureResult
+from stages.registry import ShapeParams, ShapeResult, Status, TextureParams, TextureResult
 from stages import trellis2 as t2
 from stages import pixal3d as p3d
 
@@ -98,6 +101,7 @@ def instrument(stage, key, factory):
 for key in ui.registry.specs["background"]:
     instrument("background", key, Remover)
 instrument("shape", "trellis2_512", Shape)
+instrument("shape", "trellis2_1024_cascade", Shape)
 instrument("shape", "triposg", Shape)
 instrument("shape", "pixal3d", lambda runtime: Shape(runtime, p3d.STATE_FORMAT))
 for key in ("trellis2", "trellis2_mesh", "pixal3d"):
@@ -330,6 +334,104 @@ def inputs_stay_inside_the_job():
         except gr.Error as e:
             assert "cut-out" in str(e)
     assert len(Texturer.calls) == count
+
+
+class NativePipe:
+    """Observe the inputs to both native samplers. A pixel stands in for an image embedding."""
+    device, low_vram, moge = "cpu", False, None
+    models = {"tex_slat_flow_model_512": None, "tex_slat_flow_model_1024": None}
+    image_cond_model = rembg_model = SimpleNamespace(model=None)
+
+    def __init__(self):
+        self.samples, self.preprocessed, self.resolutions = [], [], []
+
+    def preprocess_image(self, image):
+        self.preprocessed.append(image.getpixel((0, 0)))
+        return image
+
+    def get_cond(self, images, resolution):
+        self.resolutions.append(resolution)
+        return {"cond": torch.tensor([images[0].getpixel((0, 0))])}
+
+    def sample_tex_slat(self, cond, model, slat, sampler):
+        self.samples.append(tuple(cond["cond"][0].tolist()))
+        return "tex"
+
+    def run_texture(self, slat, grid, image, camera, sampler):
+        assert (grid, camera) == (32, {"fov": 1})
+        self.samples.append(image.getpixel((0, 0)))
+        return "tex"
+
+    def decode_latent(self, *args):
+        return ["out"]
+
+    def export_glb(self, out, output, **kwargs):
+        write_glb(output)
+        return True, True, False, "gpu", "gpu", "cumesh", False
+
+
+def native_selection(pipeline, resolution):
+    path, red = new_job(RED)
+    job = Job(path, ui.registry)
+    pixal = pipeline == "pixal3d"
+    key = "pixal3d" if pixal else "trellis2"
+    shape_key = key if pixal else f"trellis2_{pipeline}"
+    sh = job.run_shape(shape_key, ShapeParams(), background=red)
+    saved = sh / "state.pt"
+    torch.save({**job.state(sh), "pipeline": pipeline, "resolution": resolution, "steps": 12, "seed": 42,
+                "feats": torch.zeros(1, 8), "coords": torch.zeros(1, 4, dtype=torch.int32),
+                "rng_state": torch.get_rng_state(), "tex_cond": torch.tensor([RED]), "grid": 32,
+                "views": [{"image": np.array(Image.new("RGBA", (8, 8), RED)), "camera": {"fov": 1}}]}, saved)
+    before = saved.read_bytes()
+    blue = background(path, BLUE)
+    pipe = NativePipe()
+    eng = SimpleNamespace(pipe=pipe, export_glb=pipe.export_glb)
+    runtime = SimpleNamespace(engine=lambda pipelines: eng, current_engine=lambda: eng, cache={"pixal3d": eng})
+    model = p3d.Pixal3DTexturer if pixal else t2.Trellis2NativeTexturer
+    instrument("texture", key, lambda _: model(runtime))
+    try:
+        # A newer background alone must not replace the shape's own cut-out.
+        tex = job.run_texture(key, TextureParams(), shape=sh)
+        assert pipe.samples == [RED] and not pipe.preprocessed
+        page = history(ui, tex / "model.glb")
+        page.update(ui.call("use_background", path, blue))
+        page[ui.component("Project the photo onto the front")] = True
+        changed = rerun(ui, page)
+        assert pipe.samples[-1] == BLUE, (pipeline, pipe.samples)
+        assert Post.calls[-1][1] == BLUE
+        for folder in (changed["folder"], Path(changed["file"]).parent):
+            assert Path(path, read_meta(folder)["background"]) == Path(blue)
+        # Reopen an independent post override. Only the post should receive red.
+        post = job.run_post("reproject", texture=changed["folder"], background=red, landmarks=False)
+        page = history(ui, post / "model.glb")
+        restored = rerun(ui, page)
+        assert pipe.samples[-1] == BLUE and Post.calls[-1][1] == RED
+        assert Path(path, read_meta(restored["folder"])["background"]) == Path(blue)
+        assert Path(path, read_meta(Path(restored["file"]).parent)["background"]) == Path(red)
+        page.update(ui.call("use_background", path, red))
+        rerun(ui, page)
+        assert pipe.samples == [RED, BLUE, BLUE, RED]
+        assert pipe.preprocessed == [BLUE, BLUE]
+        assert pipe.resolutions == ([] if pixal else [512 if pipeline == "512" else 1024] * 2)
+        assert saved.read_bytes() == before
+    finally:
+        instrument("texture", key, Texturer)
+
+
+@check
+def native_trellis_cutout():
+    native_selection("512", 512)
+
+
+@check
+def native_cascade_cutout():
+    # The encoder still uses 1024 when the cascade lowered the shape resolution.
+    native_selection("1024_cascade", 896)
+
+
+@check
+def native_pixal_cutout():
+    native_selection("pixal3d", 1024)
 
 
 check.done()

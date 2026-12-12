@@ -18,6 +18,10 @@ a CUDA build with a visible device. Real production checks still reject inferenc
 The recovery suite constructs fake device tensors without a physical transfer. The History suite
 calls the registered Gradio callbacks with instrumented models, including a simulated landmark dependency.
 It checks both pixel colors and saved references after reopening and overriding a result.
+The native cases in `tests/stages/job_check.py` run the real texturer adapters with instrumented
+samplers for TRELLIS.2 512, 1024 cascade and Pixal3D. They check the original cut-out, a manual
+replacement, a separate post input restored from History and a return to the original cut-out.
+All three cases reproduced stale sampler inputs at `a6c8498`.
 
 The repair suite uses sparse files, the real loader with simulated tensor reads and a local HTTP server.
 It checks Background, Shape 512, an incomplete 1024, Shape 512 again and expansion after repair.
@@ -27,6 +31,10 @@ an already cached weight file.
 
 ## What counts as a pass
 
+* `python tests/stages/native_equivalence.py IMAGE OUT_DIR --pipeline 512 --check-override`
+  requires byte-identical normal and staged GLBs with the original cut-out. A second texture uses
+  a synthetic blue cut-out. The sampler must receive the independently encoded replacement, the GLB
+  must change, the recorded source must match and the saved shape state must remain byte-identical.
 * `tests/tiling/decode_check.py --verify` requires a completed, identical comparison. Hold latents,
   weights, dtype, device, backend and initial state fixed. Fields, levels, tensor shapes, dtypes and
   bytes must agree. Save a reference in a separate invocation with `--save-ref`. Use `--no-off`

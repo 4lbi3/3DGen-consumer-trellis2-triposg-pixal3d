@@ -255,6 +255,8 @@ class Context:
             timer = Timer(verbose=verbose)
         self.timer = timer
         self._progress = progress
+        # A native texture can reuse the shape's image features only for its original cut-out.
+        self.texture_background_changed = False
         self.workdir = Path(workdir) if workdir else None
 
     def stage(self, name):

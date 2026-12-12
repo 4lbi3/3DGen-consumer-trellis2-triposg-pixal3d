@@ -297,8 +297,9 @@ class Job:
     def run_texture(self, key, params: TextureParams, shape=None, background=None, progress=None, verbose=False):
         shape = Path(shape or self.latest("shape") or self._missing("shape"))
         smeta = read_meta(shape)
+        parent = meta_ref(self.root, smeta, "parent")
         if background is None:
-            background = meta_ref(self.root, smeta, "parent") or self.latest("background")
+            background = parent or self.latest("background")
         background = Path(background or self._missing("background"))
         spec = self.registry.get("texture", key)
         state = self.state(shape) if spec.accepts_states else None
@@ -316,6 +317,7 @@ class Job:
         folder = _free(self.root / "texture" / key)
         folder.mkdir(parents=True)
         ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
+        ctx.texture_background_changed = state is not None and (parent is None or background.resolve() != parent.resolve())
         model = self._model("texture", key)
         mesh = None if state is not None and not spec.accepts_external_mesh else load_mesh(shape / "mesh.glb")
         result = model.texture(mesh, self.rgba(background), params, folder / "model.glb", ctx, state=state)

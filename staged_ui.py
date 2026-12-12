@@ -312,7 +312,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             line = ""
         elif spec is ways.get("state"):
             line = "Continues from this mesh's saved state" \
-                + (": same seed and options, same GLB as Generate." if entry == "TRELLIS.2" else ".")
+                + (": same cut-out, seed and options, same GLB as Generate." if entry == "TRELLIS.2" else ".")
         elif both:
             line = "Encodes the mesh again, instead of continuing from its saved state."
         else:
@@ -826,7 +826,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
                     tx_way = gr.Markdown(elem_classes="dl-note")
                     tx_note = gr.Markdown(notes, elem_classes="dl-note")
                     tx_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED,
-                                        info="Native: same seed as the shape = the normal mode's result")
+                                        info="Native: keep the original cut-out, seed and options to match Generate")
                     tx_steps = gr.Slider(0, 100, value=start.get("steps", 0), step=1,
                                          label="Sampling steps (0 = default)")
                     tx_size = gr.Radio([1024, 2048, 4096], value=start.get("texture_size", 2048), label="Texture size")

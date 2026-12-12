@@ -176,6 +176,10 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
   Generate opens with its settings too: it kept no shape, so "Generate shape" makes it again from the photo, and then only
   the texture, for example, can be changed.
 
+Native TRELLIS.2 and Pixal3D textures default to the shape's original cut-out. Choosing another cut-out
+recomputes the texture conditioning while keeping the shape and, for Pixal3D, its camera and grid.
+Reselecting the original cut-out reuses the saved state. Reprojection follows the texture's cut-out by default.
+
 History restores the cut-out used for the texture, including for uploaded meshes. A saved reprojection can
 use a different cut-out. Its IoU and correlation thresholds, optical flow and face alignment are restored too.
 You can change the settings or choose a new cut-out. If MediaPipe is unavailable, uncheck face alignment
