@@ -340,12 +340,12 @@ registered here (its shape, then TRELLIS.2's texture).
 | `patches/cumesh-02` | free remeshing intermediates | memory peaks |
 | `patches/cumesh-03`, `cumesh-12`, `trellis2-06` | split oversized UV clusters before xatlas (`max_chart_faces`) | export time (below) |
 | `patches/trellis2-07` | tangent-space normal map of the full-resolution surface + glTF vertex tangents | low-poly output (below) |
-| `patches/trellis2-08` | drop the hidden inner surface built by remeshing before the final simplification | face budget (below) |
+| `patches/trellis2-08`, `trellis2-21` | remove hidden faces before simplification, then retest whole components on the final surface | face budget and silhouette (below) |
 | `patches/trellis2-18`, `shims/meshopt_simplify.py` | at or below 50k faces the final simplification is done by meshoptimizer (MIT, CPU) instead of CuMesh | fewer holes, sharper texture at low face counts (below) |
 | `patches/cumesh-04`, `cubvh-01` | `cuBVH` on the GPU with the MIT cubvh (built separately, optional), libigl as fallback; MSVC include order | export time (below) |
 | `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
 | `patches/cumesh-05`, `trellis2-10` | one-sided remesh (`--one-sided-remesh`): no inner surface inside thick parts | face budget (below) |
-| `patches/cumesh-06` | remesh projection (`--remesh-project`) that never flips or collapses a face | accuracy (below) |
+| `patches/cumesh-06`, `cumesh-13` | remesh projection (`--remesh-project`) that never flips or collapses a face | accuracy (below) |
 | `patches/flexgemm-02`, `engine.write_glb` | fixed launch configuration of the texture-bake kernel; textures encoded in parallel, normal map lossless | export time, identical output except the normal map (below) |
 | `patches/flexgemm-03` | fixed launch configuration of the sparse convolutions, no autotuning and no autotune cache | same output on every install, no tuning wait on first use (below) |
 | `patches/trellis2-19` | normal-map normals of the full-resolution mesh that do not depend on the winding of its faces | fewer pits and speckles in the normal map (below) |
@@ -752,8 +752,14 @@ differ by 3,613 ppm, so silhouettes are preserved. What remains invisible is mos
 cavities. The export takes 6–11 s more. Note: CuMesh's `remove_faces` keeps the flagged faces (its
 docstring says the opposite).
 
-With meshoptimizer (50k faces and below) the hidden faces are dropped on the mesh reduced to 10× the
-target, before meshoptimizer, and not at all below 10k faces ([above](#low-face-budgets-meshoptimizer)).
+With meshoptimizer (50k faces and below) the first visibility pass runs at 10 times the target
+or 200k faces, whichever is larger. Below 10k faces both passes are disabled with meshoptimizer.
+
+When hidden-face removal is enabled, the final pass repeats the visibility test on the simplified
+surface and fills gaps in the occupancy grid with extra samples on large source triangles. It only
+deletes complete connected components for which every face qualifies. This keeps those extra
+deletions from changing how the simplifier distributes triangles over the exterior. The result can
+use fewer faces than the requested budget. See the [geometry checks](docs/REVIEW_DEC06_GEOMETRY.md).
 
 ### One-sided remesh
 
@@ -803,10 +809,16 @@ without remeshing. Thin parts get two voxels thicker and edges round off by one 
 
 `--remesh-project F` moves every remeshed vertex the fraction F of the way to its closest point on the
 extracted surface, as TRELLIS.2's `remesh_project` does (its own example uses 0). The projection is
-guarded (`patches/cumesh-06`): where it would flip a face or shrink it below 10% of its area, as in
-concave folds and across thin parts, the step of that face's vertices is halved, up to four times.
-That cuts flipped faces by about ten times (0.06% → 0.004% on the boots at 0.9) and leaves none
-collapsed.
+guarded. Where the proposed step would flip a face or shrink it below 10% of its area, the step
+is reduced. After the fixed damping passes the guard holds affected vertices in place and checks
+their neighbors again until every initially nondegenerate face is within bounds. On exhaustion
+it returns the unprojected surface.
+
+Rebuild CuMesh with the updated setup scripts before using this version. In two-sided mode the
+built-in simplifiers rank edge collapses using the fixed-pass positions and carry the fully
+checked coordinates through the same collapses. One-sided hole filling changes the vertex list
+before simplification, so that path uses the checked coordinates for both operations. The
+orientation and area bounds apply to projection, before topology changes.
 
 For an uploaded mesh, the Staged texturer also accepts `remesh_project` in its model options
 (default 0, range 0 to 1). The projection is disabled when remeshing is off.
