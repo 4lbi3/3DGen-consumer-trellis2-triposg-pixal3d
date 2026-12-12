@@ -79,6 +79,14 @@ def check(directory):
     assert not compare.verdict(case, True)["identical_glb"]
     case["glb_equal"] = True
     assert all(compare.verdict(case, True).values())
+    for row in case["runs"].values():
+        row["deferred_visibility"] = True
+    assert not compare.verdict(case, False)["final_visibility_ran"]
+    for row in case["runs"].values():
+        row.update(final_faces_tested=10, final_input_md5="input", final_mask_md5="mask")
+    assert all(compare.verdict(case, True).values())
+    case["runs"]["after"]["final_mask_md5"] = "different"
+    assert not compare.verdict(case, True)["identical_final_masks"]
     case["runs"]["after"]["projection"]["faces_out_of_bounds"] = 1
     assert not compare.verdict(case, False)["projection_in_bounds"]
     print("PASS visibility, projection evidence and identical control")

@@ -95,10 +95,12 @@ def install_hooks(a):
         sync()
         t = time.perf_counter()
         fn = visibility[STATE["mode"]]
-        if "defer" not in inspect.signature(fn).parameters:
+        if "defer" in inspect.signature(fn).parameters:
+            rec["deferred_visibility"] = True
+        else:
             k.pop("defer", None)
         mask = fn(vertices, faces, orig_vertices, orig_faces, grid=grid, **k)
-        if "defer" in k:
+        if k.get("defer") is not None:
             finish, = k["defer"]
 
             def measured(v, f):
@@ -291,6 +293,11 @@ def verdict(case, control):
                   T4_time=f["export_seconds"] <= b["export_seconds"] + max(TIME_SLACK * b["export_seconds"],
                                                                            TIME_SLACK_S),
                   T4_peak=(f["peak_allocated_mib"] - b["peak_allocated_mib"]) * 2**20 <= PEAK_SLACK)
+    if any(r.get("deferred_visibility") for r in (b, f)):
+        checks["final_visibility_ran"] = all(not r.get("deferred_visibility") or
+                                              (r.get("final_faces_tested", 0) > 0 and
+                                               bool(r.get("final_input_md5")) and bool(r.get("final_mask_md5")))
+                                              for r in (b, f))
     if case["remesh_project"] > 0:
         checks["projection_ran"] = all(r.get("projection", {}).get("factor") == case["remesh_project"]
                                        and r["projection"]["faces"] > 0 for r in (b, f))
