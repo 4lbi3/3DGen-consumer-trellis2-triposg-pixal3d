@@ -130,4 +130,30 @@ vae.write_bytes(data)
 subprocess.run(cmd, check=True)
 result = load_file(str(converted / vae.relative_to(folder)))
 assert torch.equal(result["decoder.w"], torch.arange(1, 5, dtype=torch.float16))
+# Existing destination, interrupted replacement of the final shard.
+import runpy
+from unittest.mock import patch
+converter = runpy.run_path(cmd[1])
+(converted / "README.md").write_text("previous model")
+(converted / "user-file").write_text("unrelated")
+before = {p: p.read_bytes() for p in converted.rglob("*") if p.is_file()}
+replace = os.replace
+
+
+def interrupted(source, dest):
+    if Path(source).name == vae.name and Path(source).parent.name == "vae":
+        raise PermissionError("injected publish error")
+    replace(source, dest)
+
+
+with patch("os.replace", interrupted):
+    try:
+        converter["convert"](folder, converted, True)
+        raise AssertionError("publication did not fail")
+    except PermissionError as e:
+        assert "injected publish" in str(e)
+assert before == {p: p.read_bytes() for p in converted.rglob("*") if p.is_file()}
+converter["convert"](folder, converted, True)
+assert (converted / "README.md").read_text() == "fixture"
+assert (converted / "user-file").read_text() == "unrelated"
 print("PASS")

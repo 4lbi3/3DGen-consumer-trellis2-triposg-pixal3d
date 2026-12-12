@@ -28,6 +28,42 @@ SMALL = ("model_index.json", "README.md", "feature_extractor_dinov2/preprocessor
          "image_encoder_dinov2/config.json", "transformer/config.json", "vae/config.json")
 
 
+def publish(stage, dst):
+    """Replace only the managed files. Roll back earlier replacements on a publish error."""
+    if not dst.exists():
+        stage.rename(dst)
+        return
+    targets = [dst / rel for rel in (*SMALL, *FILES)]
+    for target in targets:
+        if target.parent.resolve() != dst.resolve() / target.parent.relative_to(dst):
+            raise ValueError(f"Redirected output directory: {target.parent}")
+        if target.is_dir():
+            raise IsADirectoryError(target)
+    backup = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".triposg-backup-"))
+    changed = []
+    try:
+        for i, target in enumerate(targets):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            saved = None
+            if os.path.lexists(target):
+                saved = backup / str(i)
+                os.replace(target, saved)
+            changed.append((target, saved))
+            os.replace(stage / target.relative_to(dst), target)
+    except BaseException:
+        try:
+            for target, saved in reversed(changed):
+                if saved is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(saved, target)
+        except OSError as error:
+            raise RuntimeError(f"Cannot restore previous weights. Backup retained at {backup}") from error
+        backup.rmdir()
+        raise
+    shutil.rmtree(backup)
+
+
 def convert(src, dst, verify):
     if src.resolve() == dst.resolve():
         raise ValueError("Choose a destination different from the source snapshot")
@@ -50,12 +86,7 @@ def convert(src, dst, verify):
                 del saved
             print(rel, len(weights), "tensors", round((stage / rel).stat().st_size / 2**30, 2), "GiB", flush=True)
             del weights
-        if not dst.exists():
-            stage.rename(dst)
-        else:
-            for rel in (*SMALL, *FILES):
-                (dst / rel).parent.mkdir(parents=True, exist_ok=True)
-                os.replace(stage / rel, dst / rel)
+        publish(stage, dst)
 
 
 if __name__ == "__main__":

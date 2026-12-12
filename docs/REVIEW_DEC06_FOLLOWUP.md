@@ -31,6 +31,8 @@ The GPU was an RTX 3060 12 GB with PyTorch 2.6.0+cu124. No Windows, laptop or RO
   now ignore HIP and ROCR masks. The tests simulate the builds and visibility.
 * **B5** The converter now uses the runtime safetensors reader and stages the full conversion.
   The CLI rejected a final shard truncated by eight bytes before publishing the destination.
+  An injected write failure on the last shard restored the previous destination byte for byte,
+  including an unrelated file.
 * **B6** A 2048 x 1200 image with one alpha-254 pixel retained its 1022 x 1022 crop without a
   remover call. Opaque 1 x 1 and 2 x 2 masks were refused. All 72 example cut-outs and their RGB
   versions matched upstream crops byte for byte with the same number of removal calls.
@@ -70,6 +72,13 @@ pixels. At factor 1 its largest new region had four pixels. Both exports at fact
 regions of at least nine lost pixels when each was compared to the source alone. The CuMesh
 fallback at factor 1 introduced two new nine-pixel regions across the views. Counts are per view
 and cannot identify the number of distinct physical holes. This diagnostic does not change T2.
+
+A further run used the 19,806-face candidate output at factor 0 as the common low-poly input.
+At factor 1 and the same 20,000-face budget, both meshoptimizer exports lost at most three connected
+interior source pixels. The two exports still failed the direct T1, T2 and T3 comparison (minimum IoU
+0.989519, largest T2 region 71 pixels, p99 distance 1.347 voxels). The T4 and projection bounds passed.
+These measurements cover one object and its derivative. The new verifier exposes differences that
+the synthetic checks alone cannot rule out.
 
 Run the commands in [the first report](REVIEW_DEC06.md) with the following additional options.
 Use the same input hashes to reproduce the measurements. The imported GLB came from the previous
