@@ -59,7 +59,7 @@ def _p(a, t):
     return a.ctypes.data_as(ctypes.POINTER(t))
 
 
-def simplify_arrays(vertices, faces, target_faces):
+def simplify_arrays(vertices, faces, target_faces, *, payload=None):
     """float32 (N, 3), (M, 3) indices -> float32 (N', 3), uint32 (M', 3) with at most target_faces faces."""
     lib = _load()
     u32, f32 = ctypes.c_uint, ctypes.c_float
@@ -85,13 +85,26 @@ def simplify_arrays(vertices, faces, target_faces):
     of = np.empty(n, np.uint32)
     lib.meshopt_remapVertexBuffer(ov.ctypes.data, wv.ctypes.data, uv, 12, _p(fr, u32))
     lib.meshopt_remapIndexBuffer(_p(of, u32), _p(out, u32), n, _p(fr, u32))
+    if payload is not None:
+        # Apply the same weld and vertex fetch maps to the guarded positions.
+        # The simplifier only changes indices. For a welded point meshopt uses
+        # the last input slot, consistently for both coordinate sets.
+        positions = np.ascontiguousarray(payload, dtype=np.float32)
+        if positions.shape != v.shape:
+            raise ValueError("payload must have the same shape as vertices")
+        lib.meshopt_remapVertexBuffer(wv.ctypes.data, positions.ctypes.data, nv, 12, _p(remap, u32))
+        lib.meshopt_remapVertexBuffer(ov.ctypes.data, wv.ctypes.data, uv, 12, _p(fr, u32))
     return ov, of.reshape(-1, 3)
 
 
-def simplify(vertices, faces, target_faces):
+def simplify(vertices, faces, target_faces, *, payload=None):
     """torch (N, 3) float, (M, 3) int -> torch float32, int32 on the input's device."""
     import torch
-    ov, of = simplify_arrays(vertices.detach().float().cpu().numpy(), faces.detach().int().cpu().numpy(), target_faces)
+    ov, of = simplify_arrays(vertices.detach().float().cpu().numpy(), faces.detach().int().cpu().numpy(), target_faces,
+                             payload=None if payload is None else payload.detach().float().cpu().numpy())
     dev = vertices.device
     return (torch.from_numpy(ov).to(dev).contiguous(),
             torch.from_numpy(of.astype(np.int32)).to(dev).contiguous())
+
+
+simplify.supports_payload = True

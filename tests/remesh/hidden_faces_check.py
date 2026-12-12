@@ -131,6 +131,17 @@ def load(path):
 def run(pp, name, source, open_top=False, rot=None, expect_inner="all"):
     v, f, inner = shells(open_top=open_top, rot=rot)
     hidden = pp._hidden_faces(v, f, *source, grid=GRID, view_subdiv=VIEW_SUBDIV, view_res=VIEW_RES)
+    # Exercise the actual two-stage exporter contract, with a no-op
+    # decimator. The second pass sees exactly the surviving faces.
+    deferred = []
+    first = pp._hidden_faces(v, f, *source, grid=GRID, view_subdiv=VIEW_SUBDIV, view_res=VIEW_RES,
+                             defer=deferred)
+    finish, = deferred
+    combined = first.clone()
+    combined[~first] = finish(v, f[~first])
+    assert torch.equal(combined, hidden), (name, int(first.sum()), int(combined.sum()), int(hidden.sum()))
+    if name == "12 triangles":
+        assert int(first.sum()) < int(hidden.sum()), "dense second pass was not exercised"
     n_in, n_out = int(inner.sum()), int((~inner).sum())
     h_in, h_out = int((hidden & inner).sum()), int((hidden & ~inner).sum())
     want_in = n_in if expect_inner == "all" else 0

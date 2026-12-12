@@ -1,0 +1,143 @@
+diff --git a/src/cumesh.h b/src/cumesh.h
+--- a/src/cumesh.h
++++ b/src/cumesh.h
+@@ -2,2 +2,3 @@
+
++#include <optional>
+ #include <cuda.h>
+@@ -454,3 +455,4 @@
+      */
+-    std::tuple<int, int> simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing=false);
++    std::tuple<int, int> simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing=false,
++                                       std::optional<torch::Tensor> payload=std::nullopt);
+
+diff --git a/src/ext.cpp b/src/ext.cpp
+--- a/src/ext.cpp
++++ b/src/ext.cpp
+@@ -60,3 +60,4 @@
+         .def("unify_face_orientations", &cumesh::CuMesh::unify_face_orientations)
+-        .def("simplify_step", &cumesh::CuMesh::simplify_step)
++        .def("simplify_step", &cumesh::CuMesh::simplify_step, py::arg("lambda_edge_length"),
++             py::arg("lambda_skinny"), py::arg("threshold"), py::arg("timing"), py::arg("payload") = py::none())
+         .def("compute_charts", &cumesh::CuMesh::compute_charts)
+diff --git a/src/simplify.cu b/src/simplify.cu
+--- a/src/simplify.cu
++++ b/src/simplify.cu
+@@ -342,2 +342,3 @@
+     float3* vertices,
++    float3* payload,
+     int3* faces,
+@@ -385,2 +386,7 @@
+     vertices[e0] = { v_new.x, v_new.y, v_new.z };
++    // Carry the constrained surface through exactly the same edge collapses.
++    if (payload) {
++        Vec3f p = Vec3f(payload[e0]) * w0 + Vec3f(payload[e1]) * (1.0f - w0);
++        payload[e0] = { p.x, p.y, p.z };
++    }
+     vertices_kept[e1] = 0;
+@@ -450,2 +456,3 @@
+     CuMesh& ctx,
++    float3* payload,
+     float collapse_thresh,
+@@ -462,2 +469,3 @@
+         ctx.vertices.ptr,
++        payload,
+         ctx.faces.ptr,
+@@ -501,2 +509,10 @@
+     swap_buffers(ctx.temp_storage, ctx.vertices);
++    if (payload && new_num_vertices < V) {
++        // The old vertex buffer holds V float3s and is now scratch space.
++        compress_vertices_kernel<<<(V+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
++            ctx.vertices_map.ptr, payload, V, reinterpret_cast<float3*>(ctx.temp_storage.ptr));
++        CUDA_CHECK(cudaGetLastError());
++        CUDA_CHECK(cudaMemcpyAsync(payload, ctx.temp_storage.ptr, new_num_vertices * sizeof(float3),
++                                   cudaMemcpyDeviceToDevice, stream));
++    }
+
+@@ -530,3 +546,15 @@
+
+-std::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing) {
++std::tuple<int, int> CuMesh::simplify_step(float lambda_edge_length, float lambda_skinny, float threshold, bool timing,
++                                          std::optional<torch::Tensor> payload) {
++    float3* carried = nullptr;
++    if (payload) {
++        int device;
++        CUDA_CHECK(cudaGetDevice(&device));
++        const auto& p = *payload;
++        TORCH_CHECK(p.is_cuda() && p.get_device() == device && p.is_contiguous() &&
++                    p.scalar_type() == torch::kFloat32 && p.dim() == 2 &&
++                    p.size(0) == num_vertices() && p.size(1) == 3 && !p.requires_grad(),
++                    "payload must be a contiguous float32 [V, 3] tensor on the current GPU without gradients");
++        carried = reinterpret_cast<float3*>(p.data_ptr<float>());
++    }
+     cudaStream_t stream = current_stream();
+@@ -576,3 +604,3 @@
+     if (timing) start = std::chrono::high_resolution_clock::now();
+-    collapse_edges(*this, threshold, stream);
++    collapse_edges(*this, carried, threshold, stream);
+     if (timing) {
+diff --git a/cumesh/cumesh.py b/cumesh/cumesh.py
+--- a/cumesh/cumesh.py
++++ b/cumesh/cumesh.py
+@@ -343,3 +343,3 @@
+     
+-    def simplify(self, target_num_faces: int, verbose: bool=False, options: dict={}):
++    def simplify(self, target_num_faces: int, verbose: bool=False, options: dict={}, payload=None):
+         """
+@@ -351,2 +351,4 @@
+             options: a dictionary of options for the simplification algorithm.
++            payload: optional [V, 3] surface positions. Updated in place alongside the cost coordinates.
++                After simplification the first self.num_vertices rows correspond to the retained vertices.
+         """
+@@ -368,3 +370,7 @@
+             
+-            new_num_vert, new_num_face = self.cu_mesh.simplify_step(lambda_edge_length, lambda_skinny, thresh, False)
++            args = (lambda_edge_length, lambda_skinny, thresh, False)
++            if payload is None:
++                new_num_vert, new_num_face = self.cu_mesh.simplify_step(*args)
++            else:
++                new_num_vert, new_num_face = self.cu_mesh.simplify_step(*args, payload[:self.num_vertices])
+             
+diff --git a/cumesh/remeshing.py b/cumesh/remeshing.py
+--- a/cumesh/remeshing.py
++++ b/cumesh/remeshing.py
+@@ -220,2 +220,3 @@
+     one_sided: bool = False,
++    collapse_plan: Optional[dict] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+@@ -515,3 +516,4 @@
+         projected_verts = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
+-        mesh_vertices, stats = _guarded_projection(mesh_vertices, mesh_triangles, projected_verts, project_back)
++        mesh_vertices, stats = _guarded_projection(mesh_vertices, mesh_triangles, projected_verts, project_back,
++                                                    collapse_plan=collapse_plan)
+         if verbose:
+@@ -523,3 +525,3 @@
+
+-def _guarded_projection(v, f, target, factor, max_halvings=4, min_area_ratio=0.1, max_rounds=32):
++def _guarded_projection(v, f, target, factor, max_halvings=4, min_area_ratio=0.1, max_rounds=32, collapse_plan=None):
+     """Move the vertices `factor` of the way to `target`, but never so far that a face flips or shrinks
+@@ -530,3 +532,5 @@
+     that takes more than `max_rounds` checks, no vertex moves (the surface before the projection).
+-    A face of zero area before the move has no side to keep: its vertices stay, it is not checked."""
++    A face of zero area has no orientation. Hold its vertices by the end of the fixed damping phase.
++    An optional collapse plan gets the fixed-pass cost coordinates only when further holds change them.
++    These are for ordering edge collapses only. The returned coordinates always pass the full guard."""
+     f = f.long()
+@@ -545,3 +549,2 @@
+     t = torch.full((v.shape[0],), float(factor), device=v.device)
+-    t[vertices_of(~checked)] = 0
+     delta = target - v
+@@ -551,3 +554,3 @@
+         nv = v + t[:, None] * delta
+-        bad = out_of_bounds(nv)
++        bad = ~checked | out_of_bounds(nv)
+         if not bad.any():
+@@ -564,4 +567,8 @@
+                 break
++            if rounds == 0 and collapse_plan is not None:
++                collapse_plan["cost_vertices"] = nv
+             rounds += 1
+             if rounds > max_rounds:
++                if collapse_plan is not None:
++                    collapse_plan.pop("cost_vertices", None)
+                 nv, fallback = v.clone(), True

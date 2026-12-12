@@ -70,7 +70,15 @@ def flip_case(gp):
     v, t = lift(FLIP_V), lift(FLIP_T)
     good = True
     for factor in (1.0, 0.9):
-        out, stats = gp(v, STRIP, t, factor)
+        plan = {}
+        out, stats = gp(v, STRIP, t, factor, collapse_plan=plan)
+        assert torch.equal(out, gp(v, STRIP, t, factor)[0])
+        if factor == 1.0:
+            assert not within(v, plan["cost_vertices"], STRIP)[0].all()
+            assert not torch.equal(plan["cost_vertices"], out)
+            fallback = {}
+            held, info = gp(v, STRIP, t, factor, max_rounds=0, collapse_plan=fallback)
+            assert info["fallback"] and not fallback and torch.equal(held, v)
         ok, same = within(v, out, STRIP)
         before, after = area2(v, STRIP), area2(out, STRIP)
         print(f"  four triangles, fraction {factor}: doubled areas {[round(x, 5) for x in before.tolist()]} -> "
@@ -111,6 +119,7 @@ def degenerate_case(gp):
     target[0] += torch.tensor([0.4, 0.9, 0.0])
     out, stats = gp(v, STRIP, target, 1.0)
     ok, _ = within(v, out, STRIP)
+    assert torch.equal(v[STRIP[2]], out[STRIP[2]])
     print(f"  a face of zero area before the move: returns, stats {stats}: {'ok' if ok.all() else 'FAILS'}")
     return bool(ok.all())
 

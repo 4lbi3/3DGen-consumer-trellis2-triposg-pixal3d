@@ -72,7 +72,9 @@ def install_hooks(a):
     def digest(fn):
         return hashlib.sha256(inspect.getsource(fn).encode()).hexdigest()
 
-    baseline = load_module("post_before", a.before_postprocess) if a.before_postprocess else installed
+    # Load a separate module so a deferred pass calls its own implementation,
+    # even when the instrumented installed exporter is the baseline.
+    baseline = load_module("post_before", a.before_postprocess or installed.__file__)
     candidate = load_module("post_after", a.postprocess)
     posts = {"before": baseline, "after": candidate}
     visibility = {key: mod._hidden_faces for key, mod in posts.items()}
@@ -92,7 +94,26 @@ def install_hooks(a):
         del tri, longest
         sync()
         t = time.perf_counter()
-        mask = visibility[STATE["mode"]](vertices, faces, orig_vertices, orig_faces, grid=grid, **k)
+        fn = visibility[STATE["mode"]]
+        if "defer" not in inspect.signature(fn).parameters:
+            k.pop("defer", None)
+        mask = fn(vertices, faces, orig_vertices, orig_faces, grid=grid, **k)
+        if "defer" in k:
+            finish, = k["defer"]
+
+            def measured(v, f):
+                rec["final_input_md5"] = md5(v, f)
+                sync()
+                start = time.perf_counter()
+                final = finish(v, f)
+                sync()
+                rec["final_hidden_seconds"] = round(time.perf_counter() - start, 3)
+                rec["final_faces_tested"] = len(f)
+                rec["final_hidden"] = int(final.sum())
+                rec["final_mask_md5"] = md5(final)
+                return final
+
+            k["defer"][:] = [measured]
         sync()
         rec["hidden_seconds"] = round(time.perf_counter() - t, 3)
         rec["faces_tested"] = int(faces.shape[0])
@@ -109,6 +130,9 @@ def install_hooks(a):
 
         def projection(v, f, target, factor, **k):
             gp = projections[STATE["mode"]]
+            # Older projection sources have no optional collapse-cost output.
+            if "collapse_plan" not in inspect.signature(gp).parameters:
+                k.pop("collapse_plan", None)
             sync()
             t = time.perf_counter()
             nv, stats = gp(v, f, target, factor, **k)
@@ -275,6 +299,9 @@ def verdict(case, control):
         checks["identical_inputs"] = b.get("visibility_input_md5") == f.get("visibility_input_md5")
         checks["identical_masks"] = case.get("newly_hidden") == case.get("no_longer_hidden") == 0
         checks["identical_glb"] = case["glb_equal"]
+        if "final_input_md5" in b or "final_input_md5" in f:
+            checks["identical_final_inputs"] = b.get("final_input_md5") == f.get("final_input_md5")
+            checks["identical_final_masks"] = b.get("final_mask_md5") == f.get("final_mask_md5")
     return checks
 
 

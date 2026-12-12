@@ -1,0 +1,214 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -13,2 +13,4 @@
+ import scipy.ndimage
++import scipy.sparse.csgraph
++from concurrent.futures import ThreadPoolExecutor
+
+@@ -158,3 +160,3 @@
+ def _hidden_faces(vertices, faces, orig_vertices, orig_faces, grid=512, thin=1 / 32, close=2, view_subdiv=2,
+-                  view_res=1024):
++                  view_res=1024, defer=None, whole_only=False):
+     """Faces of a remeshed surface that face the inside of thick parts or enclosed cavities and are never
+@@ -176,21 +178,2 @@
+
+-    # (1) visibility from outside
+-    seen = torch.zeros(f.shape[0], dtype=torch.bool, device=device)
+-    ctx = dr.RasterizeCudaContext()
+-    ones = torch.ones_like(vertices[:, :1])
+-    for d in trimesh.creation.icosphere(subdivisions=view_subdiv).vertices:
+-        z = torch.tensor(d, dtype=torch.float32, device=device)  # camera looks along -z = towards the center
+-        helper = torch.tensor([0.0, 0.0, 1.0] if abs(d[1]) > 0.9 else [0.0, 1.0, 0.0], device=device)
+-        x = torch.nn.functional.normalize(torch.linalg.cross(helper, z, dim=0), dim=0)
+-        y = torch.linalg.cross(z, x, dim=0)
+-        clip = torch.cat([vertices @ torch.stack([x, y], 1) / 0.9,           # x, y in [-1, 1]
+-                          -(vertices @ z)[:, None] / 2, ones], dim=1)          # depth: nearer = smaller
+-        rast, _ = dr.rasterize(ctx, clip[None].contiguous(), faces.int().contiguous(), resolution=[view_res, view_res])
+-        ids = rast[0, ..., 3].long() - 1
+-        seen[ids[ids >= 0]] = True
+-        del clip, rast, ids
+-    seen_vertices = torch.zeros(vertices.shape[0], dtype=torch.bool, device=device)
+-    seen_vertices[f[seen].reshape(-1)] = True
+-    seen = seen_vertices[f].any(dim=1)
+-
+     # (2) thin space in front: occupancy grid of the original surface, walk along the normal
+@@ -206,4 +189,13 @@
+         occ[i[:, 0], i[:, 1], i[:, 2]] = True
+-    del tri
+-    _mark_large_faces(occ, orig_vertices, of, grid, to_idx)
++    del tri, p, i
++    if defer is None:
++        _mark_large_faces(occ, orig_vertices, of, grid, to_idx)
++    else:
++        # Before decimation use the fixed point samples for collapse planning.
++        # Filling gaps now can change the exterior through the global face budget.
++        # Retest the actual output, including the interiors of coarse triangles.
++        def finish(v, f):
++            return _hidden_faces(v, f, orig_vertices, orig_faces, grid, thin, close, view_subdiv, view_res,
++                                 whole_only=True)
++        defer.append(finish)
+     # empty space not connected to the grid border (6-connectivity) is enclosed
+@@ -213,11 +205,59 @@
+         walls = torch.nn.functional.max_pool3d(occ[None, None].half(), 2 * close + 1, stride=1, padding=close)[0, 0] > 0
+-    empty = (~walls).cpu().numpy()
++    # Outside the padded source bounds every cell belongs to the exterior.
++    # Label only this box, keeping an empty border around the dilated walls.
++    lo = (to_idx(orig_vertices.amin(0)) - close - 2).clamp(min=0).tolist()
++    hi = (to_idx(orig_vertices.amax(0)) + close + 3).clamp(max=n).tolist()
++    box = tuple(slice(a, b) for a, b in zip(lo, hi))
++    empty = (~walls[box]).cpu().numpy()
+     del walls
+-    labels, count = scipy.ndimage.label(empty)
+-    del empty
+-    outside = np.unique(np.concatenate([labels[[0, -1]].ravel(), labels[:, [0, -1]].ravel(), labels[:, :, [0, -1]].ravel()]))
+-    is_outside = np.zeros(count + 1, dtype=bool)
+-    is_outside[outside[outside > 0]] = True
+-    exterior = torch.from_numpy(is_outside[labels]).to(device)  # lookup table: no large temporaries
+-    del labels
++    # Label empty space on the CPU while the GPU rasterizes all views.
++    # Only the cropped numpy array crosses the thread boundary.
++    def outside_cells(empty):
++        labels, count = scipy.ndimage.label(empty)
++        del empty
++        outside = np.unique(np.concatenate([labels[[0, -1]].ravel(), labels[:, [0, -1]].ravel(), labels[:, :, [0, -1]].ravel()]))
++        is_outside = np.zeros(count + 1, dtype=bool)
++        is_outside[outside[outside > 0]] = True
++        ids = np.flatnonzero(is_outside)
++        return labels == int(ids[0]) if len(ids) == 1 else is_outside[labels]
++
++    with ThreadPoolExecutor(max_workers=1) as pool:
++        future = pool.submit(outside_cells, empty)
++        del empty
++        # (1) visibility from outside
++        seen = torch.zeros(f.shape[0], dtype=torch.bool, device=device)
++        ctx = dr.RasterizeCudaContext()
++        ones = torch.ones_like(vertices[:, :1])
++        for d in trimesh.creation.icosphere(subdivisions=view_subdiv).vertices:
++            z = torch.tensor(d, dtype=torch.float32, device=device)  # camera looks along -z = towards the center
++            helper = torch.tensor([0.0, 0.0, 1.0] if abs(d[1]) > 0.9 else [0.0, 1.0, 0.0], device=device)
++            x = torch.nn.functional.normalize(torch.linalg.cross(helper, z, dim=0), dim=0)
++            y = torch.linalg.cross(z, x, dim=0)
++            clip = torch.cat([vertices @ torch.stack([x, y], 1) / 0.9,           # x, y in [-1, 1]
++                              -(vertices @ z)[:, None] / 2, ones], dim=1)          # depth: nearer = smaller
++            rast, _ = dr.rasterize(ctx, clip[None].contiguous(), faces.int().contiguous(), resolution=[view_res, view_res])
++            ids = rast[0, ..., 3].long() - 1
++            seen[ids[ids >= 0]] = True
++            del clip, rast, ids
++        seen_vertices = torch.zeros(vertices.shape[0], dtype=torch.bool, device=device)
++        seen_vertices[f[seen].reshape(-1)] = True
++        seen = seen_vertices[f].any(dim=1)
++        outside = future.result()
++    del future, ctx
++    if whole_only:
++        # A late deletion must never cut into a surviving component, even at
++        # a vertex shared by two otherwise disconnected sheets.
++        i, j, k = faces.cpu().numpy().T
++        edges = scipy.sparse.coo_matrix((np.ones(2 * len(i), np.uint8), (np.r_[i, j], np.r_[j, k])),
++                                        shape=(len(vertices), len(vertices)))
++        count, labels = scipy.sparse.csgraph.connected_components(edges, directed=False)
++        component = torch.from_numpy(labels[i]).long().to(device)
++        keep = torch.zeros(count, dtype=torch.bool, device=device)
++        keep[component[seen]] = True
++        if keep[component].all():
++            return torch.zeros_like(seen)
++
++    exterior = torch.ones_like(occ)
++    exterior[box] = torch.from_numpy(outside).to(device)
++    del outside
+     if close > 0:  # grow the exterior back over the thickened walls
+@@ -238,3 +278,7 @@
+     del occ, enclosed
+-    return ~seen & (thin_front | enclosed_front)
++    hidden = ~seen & (thin_front | enclosed_front)
++    if whole_only:
++        keep[component[~hidden]] = True
++        return ~keep[component]
++    return hidden
+
+@@ -487,2 +531,5 @@
+         torch.cuda.empty_cache()
++        # A one-sided hole fill changes vertex numbering before decimation.
++        plan = None if remesh_one_sided or (simplifier is not None and
++                    not getattr(simplifier, "supports_payload", False)) else {}
+         # Perform Dual Contouring remeshing (rebuilds topology)
+@@ -497,2 +544,3 @@
+             bvh = bvh,
++            collapse_plan=plan,
+             **({"one_sided": True} if remesh_one_sided else {}),
+@@ -507,3 +555,8 @@
+         mesh = cumesh.CuMesh()
+-        mesh.init(remeshed_vertices, remeshed_faces)
++        # Rank collapses on the fixed damping pass. Carry every converged
++        # coordinate through those same collapses, including both compactions.
++        costs = plan.pop("cost_vertices", None) if plan is not None else None
++        payload = remeshed_vertices if costs is not None else None
++        mesh.init(costs if costs is not None else remeshed_vertices, remeshed_faces)
++        del costs
+         del remeshed_vertices, remeshed_faces
+@@ -517,28 +570,46 @@
+         
++        deferred = []
++        if remove_hidden or simplifier is not None:
++            limit = decimation_target * 3 if simplifier is None else presimplify_faces
++            if mesh.num_faces > limit:
++                mesh.simplify(limit, verbose=verbose, payload=payload)
++            if payload is not None:
++                payload = payload[:mesh.num_vertices].clone()
+         if remove_hidden:
+-            # simplify first (faces large enough for the visibility test), drop hidden faces, simplify again
+-            # (with a simplifier: CuMesh down to presimplify_faces, the simplifier reduces after the drop)
+-            if simplifier is None:
+-                mesh.simplify(decimation_target * 3, verbose=verbose)
+-            elif mesh.num_faces > presimplify_faces:
+-                mesh.simplify(presimplify_faces, verbose=verbose)
+             vertices, faces = vertices.cuda(), faces.cuda()
+-            hidden = _hidden_faces(*mesh.read(), vertices, faces, grid=min(resolution, 512))
++            v, f = mesh.read()
++            hidden = _hidden_faces(v, f, vertices, faces, grid=min(resolution, 512), defer=deferred)
+             if verbose:
+                 print(f"Removing {int(hidden.sum())} hidden faces of {mesh.num_faces}")
+-            mesh.remove_faces((~hidden).contiguous())  # CuMesh keeps the flagged faces (the docstring says the opposite)
++            if payload is not None:
++                # remove_unreferenced_vertices compacts by prefix sum in input order.
++                used = torch.zeros(len(v), dtype=torch.bool, device=v.device)
++                used[f[~hidden].long().reshape(-1)] = True
++                payload = payload[used]
++                del used
++            del v, f
++            mesh.remove_faces((~hidden).contiguous())
+             mesh.remove_unreferenced_vertices()
+             del hidden
+-        # Simplify and clean the remeshed result (similar logic to above)
++
+         if simplifier is None:
+-            mesh.simplify(decimation_target, verbose=verbose)
+-        else:
+-            # CuMesh down to presimplify_faces, then the simplifier to the target
+-            if mesh.num_faces > presimplify_faces:
+-                mesh.simplify(presimplify_faces, verbose=verbose)
+-            if mesh.num_faces > decimation_target:
+-                simple_vertices, simple_faces = simplifier(*mesh.read(), decimation_target)
+-                mesh = cumesh.CuMesh()
+-                mesh.init(simple_vertices, simple_faces)
+-                del simple_vertices, simple_faces
++            mesh.simplify(decimation_target, verbose=verbose, payload=payload)
++        elif mesh.num_faces > decimation_target:
++            options = {} if payload is None else {"payload": payload}
++            v, f = simplifier(*mesh.read(), decimation_target, **options)
++            mesh = cumesh.CuMesh()
++            mesh.init(v, f)
++            del v, f, options
++            payload = None
++        if payload is not None:
++            cost_vertices, f = mesh.read()
++            mesh = cumesh.CuMesh()
++            mesh.init(payload[:len(cost_vertices)], f)
++            del payload, cost_vertices, f
++        for finish in deferred:
++            hidden = finish(*mesh.read())
++            if hidden.any():
++                mesh.remove_faces((~hidden).contiguous())
++                mesh.remove_unreferenced_vertices()
++            del hidden
+         if verbose:
