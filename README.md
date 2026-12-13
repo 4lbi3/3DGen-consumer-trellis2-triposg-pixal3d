@@ -103,7 +103,8 @@ open and press Ctrl+C there to stop. If weights are missing, download them separ
 download. It uses the local `.venv`. If that is missing, it accepts a trusted venv directory on one line
 in `venv.local.txt` (no quotes). Only use a venv you control.
 
-Private mode disables Gradio sharing and analytics, puts Hugging Face in offline mode, omits login tokens
+Private mode restricts the UI to local resources, disables Gradio sharing and analytics,
+puts Hugging Face in offline mode, omits login tokens
 and opens a separate history under `outputs/private`. Temporary uploads and thumbnails stay in `cache/private`.
 These files persist on disk. Use trusted weights, extensions and saved jobs. Loopback still allows other
 processes on this computer to connect, and the launcher is not a network sandbox. It skips `env.local.ps1`.

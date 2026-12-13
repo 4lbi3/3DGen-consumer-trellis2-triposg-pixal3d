@@ -301,6 +301,20 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
     return demo
 
 
+# The Gradio template includes external preconnects and a CDN script even with analytics off.
+# Keep the private UI on this origin. Gradio needs inline code and the 3D viewer uses blob workers.
+async def private_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
+        "style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:7862 blob: data:; "
+        "object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
+    response.headers["X-DNS-Prefetch-Control"] = "off"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to serve on the local network")
@@ -319,6 +333,9 @@ def main():
     args = ap.parse_args()
     launch_options = {}
     if PRIVATE:
+        from starlette.middleware import Middleware
+        from starlette.middleware.base import BaseHTTPMiddleware
+        launch_options["app_kwargs"] = {"middleware": [Middleware(BaseHTTPMiddleware, dispatch=private_headers)]}
         args.host, args.port = "127.0.0.1", 7862
         private_dir = ROOT / "outputs" / "private"
         args.outputs = str(private_dir / "app")

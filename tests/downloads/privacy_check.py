@@ -71,6 +71,16 @@ with tempfile.TemporaryDirectory() as tmp:
             opts = ui.return_value.launch.call_args.kwargs
             assert opts["server_name"] == "127.0.0.1" and opts["server_port"] == 7862
             assert opts["share"] is False and opts["inbrowser"] is True
+            from starlette.applications import Starlette
+            from starlette.responses import Response
+            from starlette.testclient import TestClient
+            server = Starlette(**opts["app_kwargs"])
+            server.add_route("/", lambda request: Response("ok"))
+            with TestClient(server) as client:
+                headers = client.get("/").headers
+                policy = headers["content-security-policy"]
+                assert "default-src 'self'" in policy and "https:" not in policy
+                assert "connect-src 'self'" in policy and headers["referrer-policy"] == "no-referrer"
             folders = root / "outputs" / "private"
             assert set(opts["allowed_paths"]) == {str(folders / "app"), str(folders / "staged"),
                                                    str(ROOT / "cache" / "private" / "thumbnails")}
