@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from download_models import EXCLUDED, PINS, PIPELINES
+from launcher_env import download_environment
 from models.pixal3d import weights as pixal3d_weights     # constants; it imports torch only inside its functions
 
 ROOT = Path(__file__).resolve().parent
@@ -33,7 +34,7 @@ DINO, BIREFNET, TRIPOSG = "facebook/dinov3-vitl16-pretrain-lvd1689m", "ZhengPeng
 
 
 class DownloadError(Exception):
-    """kind: "gated" | "network" | "disk" | "cancelled" | "busy" | "other"; the message is fit to show."""
+    """kind: "gated" | "network" | "disk" | "cancelled" | "busy" | "offline" | "other"; the message is fit to show."""
 
     def __init__(self, kind, message):
         super().__init__(message)
@@ -451,16 +452,15 @@ def fetch(items, cancel=None):
     items = p.missing
     if not items:
         return
+    if os.environ.get("TRELLIS_PRIVATE") == "1":
+        raise DownloadError("offline", "Downloads are disabled in private mode. Run download_models.py separately.")
     if not p.enough:
         raise DownloadError("disk", "Not enough disk space: " + "; ".join(
             f"{path} needs {required / 1e9:.1f} GB and has {free / 1e9:.1f} GB free" for path, required, free in p.disks
             if free < required + MARGIN))
     before = {i.key: i.fetched_bytes() for i in items}
     total = sum(max(0, i.total_bytes - before[i.key]) for i in items)
-    env = dict(os.environ, HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0", HF_HUB_DISABLE_PROGRESS_BARS="1",
-               HF_HUB_DISABLE_XET="1",    # plain HTTP: partial files are resumed and their size is the progress
-               HF_HUB_VERBOSITY="error",  # its warnings print download URLs, which can be signed
-               HF_HUB_ENABLE_HF_TRANSFER="0", PYTHONUNBUFFERED="1")
+    env = download_environment()
     child = subprocess.Popen([sys.executable, str(ROOT / "model_weights.py")] + [i.key for i in items], cwd=ROOT, env=env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
     lines = queue.Queue()

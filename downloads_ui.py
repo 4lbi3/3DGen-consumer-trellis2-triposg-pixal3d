@@ -6,6 +6,7 @@ click, downloads it with progress, stop and resume; then the run starts with the
 covers. What each model needs, the sizes and the download itself are in model_weights.py and ModelSpec.status().
 """
 import html
+import os
 import threading
 import time
 
@@ -113,7 +114,10 @@ class Menu:
             else:
                 runnable = runnable if runnable is not None else value
                 if plan:
-                    label += f" · download {gb(plan.download_bytes)}"
+                    if os.environ.get("TRELLIS_PRIVATE") == "1":
+                        label += " (weights missing)"
+                    else:
+                        label += f" · download {gb(plan.download_bytes)}"
                 elif ready is None:
                     ready = value
             choices.append((label, value))
@@ -157,6 +161,8 @@ class DownloadWindow:
             if why:
                 raise gr.Error(f"This model cannot run here: {brief(why)[0]}")
             plan = self.models.plan(wanted, extra)
+            if plan and os.environ.get("TRELLIS_PRIVATE") == "1":
+                raise gr.Error("Missing or damaged weights. Run download_models.py separately, then restart private mode.")
             panel = self.ask(plan) if plan else (gr.skip(),) * len(self.panel)
             return ({"button": index, "needs": wanted, "extra": extra}, plan is None) + panel
 

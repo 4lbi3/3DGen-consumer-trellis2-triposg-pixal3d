@@ -96,12 +96,25 @@ python download_models.py --pipelines 512
 python generate.py IMAGE.png OUT.glb
 ```
 
+**Private Windows launcher.** Once setup and the model download have finished, double-click
+`run_windows.bat` from this folder. It opens http://127.0.0.1:7862 in your browser. Keep the console
+open and press Ctrl+C there to stop. If weights are missing, download them separately with
+`download_models.py` and restart. The launcher never installs packages, updates the repo or starts a model
+download. It uses the local `.venv`. If that is missing, it accepts a trusted venv directory on one line
+in `venv.local.txt` (no quotes). Only use a venv you control.
+
+Private mode disables Gradio sharing and analytics, puts Hugging Face in offline mode, omits login tokens
+and opens a separate history under `outputs/private`. Temporary uploads and thumbnails stay in `cache/private`.
+These files persist on disk. Use trusted weights, extensions and saved jobs. Loopback still allows other
+processes on this computer to connect, and the launcher is not a network sandbox. It skips `env.local.ps1`.
+Set `HF_HOME` or `HF_HUB_CACHE` before launch if you keep weights elsewhere.
+
 flash-attn has no official Windows wheel, so on native Windows generation uses PyTorch SDPA by default;
 `setup.ps1 -FlashAttnWheel <file or URL>` installs a flash-attn 2.7.3 wheel for PyTorch 2.6 / CUDA 12 /
 Python 3.12 that you have built or trust, and `env.ps1` then selects it automatically. This option is
 untested on Windows so far; the verified Windows configuration is the default, SDPA.
 
-`env.local.ps1` plays the role of `env.local.sh`. The repository keeps LF line endings on every
+`env.local.ps1` plays the role of `env.local.sh`. Except for Windows batch files, the repository keeps LF line endings on every
 platform (`.gitattributes`), whatever `core.autocrlf` says; before that file existed, a clone with
 the Git for Windows default (`autocrlf=true`) got CRLF patches and `setup.ps1` stopped at the first
 one. `setup.ps1` now applies an LF copy of each patch, so such an older clone also works after `git pull`.
@@ -964,6 +977,13 @@ applied in memory to an install without the patch:
   shapes, so the comparison covers 2 changed shapes only.
 
 ## Verification
+
+Before publishing, review `git diff --cached --name-only` for personal files and run
+`gitleaks git --staged --redact=100 --ignore-gitleaks-allow` before committing. Before pushing, run
+`gitleaks git --log-opts="--full-history -m HEAD" --redact=100 --ignore-gitleaks-allow` from the repository root.
+The GitHub workflow repeats the history scan after upload. The one historical fingerprint in
+`.gitleaksignore` is the reference mask label in `compare_rembg.py` at commit `488ab6b`.
+Keep local benchmark reports under `runs/`. Never attach an entire working folder or cache to a release.
 
 - Streaming: every tensor of all 8 checkpoints identical to the original loader; a flow model's output
   bit-identical.

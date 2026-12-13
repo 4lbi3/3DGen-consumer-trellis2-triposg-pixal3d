@@ -51,7 +51,7 @@ jobs:
           failed=0
           export PYTHONPATH="$PWD/shims:$PYTHONPATH"
           for test in tests/portability/check.py tests/stages/{texture_needs,job,history,export_device}_check.py \
-                      tests/memory/oom_recovery_check.py tests/downloads/repair_check.py \
+                      tests/memory/oom_recovery_check.py tests/downloads/{privacy,repair}_check.py \
                       tests/{remesh,tiling}/compare_check.py tests/reproject/core_check.py \
                       tests/remesh/{guarded_projection,hidden_faces}_check.py \
                       tests/{remesh/limits,normal_map/winding,preprocess/rgba_input,triposg/safetensors}_check.py; do

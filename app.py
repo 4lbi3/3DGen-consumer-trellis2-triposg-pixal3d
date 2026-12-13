@@ -40,7 +40,8 @@ CSS = """
 .stats table { display: block; width: max-content; max-width: 100%; overflow-x: auto; }
 .stats th, .stats td { white-space: nowrap; word-break: normal; overflow-wrap: normal; }
 """
-THUMBS = ROOT / "cache" / "thumbnails"
+PRIVATE = os.environ.get("TRELLIS_PRIVATE") == "1"
+THUMBS = ROOT / "cache" / ("private/thumbnails" if PRIVATE else "thumbnails")
 PIPELINE_HELP = {                              # every TRELLIS.2 pipeline type, in the order of the menu
     "512": "512 — fastest (a few minutes)",
     "1024": "1024 direct — more detail, no 512 models",
@@ -209,6 +210,8 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
 
     with gr.Blocks(title=TITLE) as demo:
         gr.Markdown(f"## {TITLE} — image to 3D")
+        if PRIVATE:
+            gr.Markdown("**Private mode** | Local access only. Model downloads are disabled. History uses outputs/private.")
         window = downloads_ui.DownloadWindow(models)
         with gr.Tab("Generate") as generate_tab:
             with gr.Row():
@@ -314,6 +317,15 @@ def main():
     ap.add_argument("--attn", default=None, choices=["auto", "flash_attn", "sdpa"],
                     help="attention backend (default: ATTN_BACKEND, else auto = flash_attn on CUDA when installed)")
     args = ap.parse_args()
+    launch_options = {}
+    if PRIVATE:
+        args.host, args.port = "127.0.0.1", 7862
+        private_dir = ROOT / "outputs" / "private"
+        args.outputs = str(private_dir / "app")
+        args.staged_outputs = str(private_dir / "staged")
+        args.gallery = [args.outputs, args.staged_outputs]
+        launch_options.update(share=False, inbrowser=os.environ.get("TRELLIS_NO_BROWSER") != "1",
+                              theme=gr.themes.Default(font=["Arial", "sans-serif"], font_mono=["monospace"]))
     if args.attn is not None:
         os.environ["ATTN_BACKEND"] = os.environ["SPARSE_ATTN_BACKEND"] = args.attn
 
@@ -337,6 +349,8 @@ def main():
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         if not gpu:                               # History stays; python download_models.py still downloads
             print(f"No generation on this computer: {why}.")
+        elif PRIVATE:
+            print("Missing weights. Run download_models.py separately, then restart private mode.")
         else:
             print("No TRELLIS.2 pipeline is complete on this computer: the web UI offers the download at the first run.")
 
@@ -346,7 +360,8 @@ def main():
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
     demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False,
                 css=CSS + downloads_ui.CSS + staged_ui.CSS + history_ui.CSS,
-                allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs])
+                allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs],
+                **launch_options)
 
 
 if __name__ == "__main__":
