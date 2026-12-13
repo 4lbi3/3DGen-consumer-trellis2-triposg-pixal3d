@@ -14,7 +14,6 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
 | CuMesh HIP build fixes (`patches/cumesh-01`: clean_up.cu, dtypes.cuh) | — | build | Small mechanical changes, first published in a ROCm install script that declares no license. |
 | TripoSG (`VAST-AI/TripoSG`, weights only) — optional shape model `stages/triposg/` of the staged mode (extra download), not in the default path | weights MIT; our code MIT | optional stage-2 shape generator | **Clean-room reimplementation.** The official TripoSG repository's transformer file (`triposg_transformer.py`) states that it is based on HunyuanDiT under the Tencent Hunyuan Community License; it was **never read** and no official TripoSG code is in this repository. The network structure was derived from the weight names and shapes, and checked with black-box input/output probes of the official modules (forward hooks; source unread), only on a rented test machine as an equivalence reference. Only the MIT-licensed parts of the official repository were read (pipeline, VAE wrapper, frequency embedding, grid extraction helpers). The image encoder runs with transformers' `Dinov2Model` (Apache-2.0) on TripoSG's DINOv2 weights (MIT). No FlashVDM, no RMBG (BiRefNet is used). See `stages/triposg/README.md`. |
 | `utils3d` | MIT | geometry utilities | Its metadata still requires `plyfile` (GPL); it imports it only inside PLY functions we do not use. `setup.sh` installs it with `--no-deps`. |
-
 | Pixal3D (`TencentARC/Pixal3D@b0cb2e1b`, optional weights) | MIT (code and weights) | `models/pixal3d/`, `download_models.py --pixal3d` | The model card still carries an `extra_gated_eu_disallowed` flag although the repository is not gated and its LICENSE/NOTICE are MIT for code, parameters and weights since 2026-05-20 (commit b648b3c); the user considers the MIT terms authoritative. Uses the same DINOv3 as TRELLIS.2. |
 | NAF (`valeoai/NAF@37f2dfc`, weights `naf_release.pth`) | Apache-2.0 | `models/pixal3d/naf.py` (vendored, modified), Pixal3D's feature upsampler | Keep `models/pixal3d/LICENSE-NAF` and the notice; natten (NAF's attention kernel) is NOT used. |
 | MoGe-2 (`microsoft/MoGe@74fbce0`, weights `Ruicheng/moge-2-vitl@39c4d5e9`) and `utils3d-moge@62f09d5` | MIT | Pixal3D's camera estimation; `setup.sh` and `setup.ps1` install both with `--no-deps` | MoGe bundles DINOv2 model code (Apache-2.0). Its declared dependencies (gradio, a FlexGEMM fork, numpy pin) are not installed: only the v2 inference path is used. |
@@ -30,7 +29,7 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
 | plyfile | GPL-3.0-or-later | not installed; imports made lazy in `o_voxel/io/ply.py` and `trellis2/utils/mesh_utils.py` |
 | easydict | LGPL-3.0-only | not installed; replaced by `trellis2/utils/attrdict.py` and `o_voxel/_attrdict.py` (verified identical behavior) |
 
-## Permissive (keep the copyright notices)
+## Component licenses and redistribution notes
 
 - **Built from source**: TRELLIS.2 + o-voxel (MIT; `o_voxel`'s metadata does not declare it, the repository
   LICENSE applies), CuMesh (MIT), xatlas (MIT), FlexGEMM (MIT), utils3d (MIT), Eigen (MPL-2.0), libigl (MPL-2.0),
@@ -51,8 +50,8 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
   commercial use, under its own terms (e.g. no reverse engineering). The CUDA toolkit (`nvcc`) is only used
   to build CuMesh, FlexGEMM and o-voxel. triton 3.2 (MIT), sympy 1.13.1 (BSD). flash-attn 2.7.3
   (BSD-3-Clause; bundles CUTLASS, BSD-3-Clause), the attention of the original TRELLIS.2, installed from its
-  official wheel; optional. No non-commercial NVIDIA research code is used on this backend either (no
-  nvdiffrast, no cubvh).
+  official wheel; optional. The CUDA build skips NVIDIA's nvdiffrast and the copy of cubvh bundled
+  with CuMesh. Setup builds the separate MIT version of cubvh described above when available.
 - **Native Windows** (`setup.ps1`): `triton-windows` 3.2 (MIT, community build of Triton for FlexGEMM's kernels);
   the CUDA Toolkit and Visual Studio Build Tools are only used to compile the extensions.
 - **Python**: transformers, timm, kornia, kornia_rs, huggingface_hub, hf-xet, safetensors, tokenizers, requests,

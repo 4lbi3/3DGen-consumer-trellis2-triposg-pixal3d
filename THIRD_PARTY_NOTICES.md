@@ -64,7 +64,7 @@ SOFTWARE.
 ```
 
 CuMesh vendors third-party code under its own licenses (xatlas: MIT; cubvh: MIT with parts under the
-NVIDIA Source Code License). The patched build used here **does not compile cubvh**.
+NVIDIA Source Code License). The patched build excludes **CuMesh's bundled copy of cubvh**.
 
 ## FlexGEMM
 
@@ -94,7 +94,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## cubvh (built from source, not modified)
+## cubvh (built separately with local patches)
+
+The [MSVC include order](patches/cubvh-01-msvc-include-order.patch) and
+[PyTorch allocator](patches/cubvh-02-torch-allocator.patch) patches apply to this version.
 
 https://github.com/ashawkey/cubvh — commit `de1badf89b54975d407c42a02a47d41fa149e486` (after PR #34,
 which replaced the code derived from instant-ngp; the BVH used by the export). Its sources also include

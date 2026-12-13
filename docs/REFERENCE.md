@@ -972,9 +972,10 @@ Keep local benchmark reports under `runs/`. Never attach an entire working folde
 
 This repository is released under the [MIT License](../LICENSE). The patches modify MIT-licensed
 upstream projects whose notices are in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
-For every runtime dependency see [LICENSES_INVENTORY.md](../LICENSES_INVENTORY.md). The default stack uses only components with
-permissive licenses according to our review (MIT, BSD, Apache-2.0, MPL-2.0, NCSA; DINOv3 under its
-own license). This is not legal advice: check for your own use case. Model weights are not included.
+The default workflow uses BiRefNet and a PyTorch rasterizer and skips the upstream video renderer.
+Model weights are downloaded separately. DINOv3 and GPU libraries have their own terms.
+See [commercial use and licenses](../README.md#commercial-use-and-licenses) and the
+[dependency inventory](../LICENSES_INVENTORY.md) for the components used in your configuration.
 
 ## Limitations
 

@@ -1,12 +1,56 @@
 # 3DGen-consumer-trellis2-triposg-pixal3d
 
-**Turn one image into a textured 3D model on your own GPU.** Run TRELLIS.2, TripoSG and Pixal3D
-from a local web interface. Generate a GLB in one pass, compare several shapes before texturing,
-or apply a new texture to a mesh you already have.
+**Turn one image into a textured 3D model on your own GPU.** Use TRELLIS.2, TripoSG and Pixal3D
+from a local web app. Generate a GLB in one pass or keep the shape and try different textures.
+
+**[Installation prerequisites](#before-you-start)** · Choose your GPU and operating system
+
+- **NVIDIA CUDA** — [Native Windows 11](#windows-with-nvidia) · [Linux](#linux-with-nvidia) · [WSL2](#wsl2-with-nvidia)
+- **AMD ROCm** — [Linux](#linux-with-amd), including the integrated Radeon 780M
+
+**Commercial use** — This app's default TRELLIS.2 workflow uses MIT-licensed components for
+background removal and texture baking. It skips three dependencies with non-commercial terms in
+Microsoft's example setup. [Compare the licenses and remaining requirements](#commercial-use-and-licenses).
 
 [What's new in 0.2.0](#whats-new-in-020) · [Install](#installation) · [Start again](#start-again) · [User guide](#user-guide) · [Upgrade](#upgrading) · [Technical reference](docs/REFERENCE.md)
 
 ![Generate shows the crown image, the cut-out, pipeline choices and the rendered GLB beside the download link.](docs/images/generate.jpg)
+
+## How this project fits
+
+[Microsoft TRELLIS.2](https://github.com/microsoft/TRELLIS.2) provides the original models and rendering
+examples. [ComfyUI-Trellis2](https://github.com/visualbruno/ComfyUI-Trellis2) lets you build a workflow
+with nodes. This project offers a standalone app and a [command line](docs/REFERENCE.md#usage).
+
+- **Work in stages.** Compare shapes from different seeds, texture a TripoSG shape with TRELLIS.2,
+  or use Pixal3D for both steps. [History](#history) lets you reopen a saved stage.
+- **Reuse an asset.** Import a GLB, OBJ or PLY in [Staged](#staged) and try a new texture or a lower
+  face count without generating the shape again.
+- **Work with limited GPU memory.** The app streams model layers as needed. [Tests](docs/REFERENCE.md#release-020)
+  include a 6 GB RTX 3060 Laptop GPU and a Radeon 780M with shared memory.
+
+## Commercial use and licenses
+
+Microsoft releases the [TRELLIS.2 code](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/LICENSE)
+and [4B weights](https://huggingface.co/microsoft/TRELLIS.2-4B) under MIT. This project's [code](LICENSE)
+also uses MIT. The difference is in the dependencies selected by Microsoft's
+[example installer](https://github.com/microsoft/TRELLIS.2/blob/75fbf0183001ed9876c8dbb35de6b68552ee08bd/setup.sh#L96-L109)
+and [model configuration](https://huggingface.co/microsoft/TRELLIS.2-4B/blob/main/pipeline.json).
+
+| Step | Microsoft example | Default in this project |
+|---|---|---|
+| Background removal | [BRIA RMBG-2.0](https://huggingface.co/briaai/RMBG-2.0) requires a separate license for commercial use | [BiRefNet weights](https://huggingface.co/ZhengPeng7/BiRefNet/blob/e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4/README.md) (MIT) |
+| Texture baking | [nvdiffrast 0.4.0](https://github.com/NVlabs/nvdiffrast/blob/v0.4.0/LICENSE.txt#L49-L54) limits use to research or evaluation | Our [PyTorch rasterizer](shims/nvdiffrast/torch.py) (MIT) |
+| Preview rendering | [nvdiffrec renderutils](https://github.com/JeffreyXiang/nvdiffrec/blob/renderutils/LICENSE.txt#L33-L35) has the same restriction | The browser displays the exported GLB. Setup skips the upstream video renderer. |
+
+**Before commercial use or redistribution**, check [Meta's DINOv3 terms](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md)
+for the image encoder, including use restrictions and redistribution requirements. GPU libraries such as
+[CUDA](https://docs.nvidia.com/cuda/eula/index.html) and optional models have their own terms.
+Selecting `--rembg rmbg2` in the CLI brings BRIA's terms back into scope.
+
+Check your rights to the input images and the intended use of the resulting assets. The
+[dependency inventory](LICENSES_INVENTORY.md) covers model weights, platform-specific components and
+build caveats. See also the [third-party notices](THIRD_PARTY_NOTICES.md).
 
 ## What's new in 0.2.0
 
@@ -210,6 +254,4 @@ Then [start the app](#start-again).
 - [CLI and advanced settings](docs/REFERENCE.md#usage) · [Staged workflows](docs/REFERENCE.md#staged-mode) · [Memory and benchmarks](docs/REFERENCE.md#weight-streaming) · [Geometry tests](docs/REVIEW_DEC06_GEOMETRY.md) · [Adding a model](docs/MODEL_REGISTRY.md)
 
 Only load saved jobs and weights from trusted sources. Jobs can include serialized model state.
-This community project uses the [MIT license](LICENSE). Model weights are downloaded separately and
-have their own terms. See [third-party notices](THIRD_PARTY_NOTICES.md) and the [dependency inventory](LICENSES_INVENTORY.md).
 The project is independent of Microsoft, AMD and NVIDIA.
