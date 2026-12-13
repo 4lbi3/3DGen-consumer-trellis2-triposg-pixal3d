@@ -96,19 +96,21 @@ python download_models.py --pipelines 512
 python generate.py IMAGE.png OUT.glb
 ```
 
-**Private Windows launcher.** Once setup and the model download have finished, double-click
-`run_windows.bat` from this folder. It opens http://127.0.0.1:7862 in your browser. Keep the console
-open and press Ctrl+C there to stop. If weights are missing, download them separately with
-`download_models.py` and restart. The launcher never installs packages, updates the repo or starts a model
-download. It uses the local `.venv`. If that is missing, it accepts a trusted venv directory on one line
-in `venv.local.txt` (no quotes). Only use a venv you control.
+**Windows launcher.** After setup, double-click `run_windows.bat`. The UI opens at
+http://127.0.0.1:7862. Keep the console open and press Ctrl+C there to stop. If a run needs missing
+weights, the UI shows their size, disk requirements and licenses. Click **Download and generate**
+to confirm. Only the download worker goes online. It can use your Hugging Face login for gated models.
+The launcher uses `outputs/app` and `outputs/staged` for results and history.
 
-Private mode restricts the UI to local resources, disables Gradio sharing and analytics,
-puts Hugging Face in offline mode, omits login tokens
-and opens a separate history under `outputs/private`. Temporary uploads and thumbnails stay in `cache/private`.
-These files persist on disk. Use trusted weights, extensions and saved jobs. Loopback still allows other
-processes on this computer to connect, and the launcher is not a network sandbox. It skips `env.local.ps1`.
-Set `HF_HOME` or `HF_HUB_CACHE` before launch if you keep weights elsewhere.
+For a separate session without downloads, run `.\run_windows.bat --private` in PowerShell.
+This mode omits login tokens and uses `outputs/private` for history and `cache/private` for temporary
+uploads and thumbnails. Both launch modes disable Gradio sharing and analytics, restrict the page
+to local resources and bind only to loopback. Other processes on this computer can still connect.
+Files persist on disk. Use trusted weights, extensions and saved jobs.
+
+The launcher uses the local `.venv`. If it is missing, specify a trusted venv directory on one line
+in `venv.local.txt` (no quotes). It skips `env.local.ps1`. Set `HF_HOME` or `HF_HUB_CACHE` before launch
+if you keep weights elsewhere.
 
 flash-attn has no official Windows wheel, so on native Windows generation uses PyTorch SDPA by default;
 `setup.ps1 -FlashAttnWheel <file or URL>` installs a flash-attn 2.7.3 wheel for PyTorch 2.6 / CUDA 12 /

@@ -34,8 +34,9 @@ def download_environment():
     return env
 
 
-def private_environment():
-    env = selected(COMMON)
+def launcher_environment(*, private=False):
+    # The UI stays offline. Only the download worker goes online after confirmation.
+    env = selected(COMMON if private else COMMON | DOWNLOAD)
     scripts = Path(sys.executable).parent
     cuda = env.get("CUDA_HOME") or env.get("CUDA_PATH_V12_4") or r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4"
     trellis = ROOT / "third_party" / "TRELLIS.2"
@@ -44,26 +45,53 @@ def private_environment():
     for source, package in ((trellis / "o-voxel", "o_voxel"), (ROOT / "third_party" / "CuMesh", "cumesh")):
         if any((source / package).glob("_C*.pyd")):
             paths.append(source)
-    cache = ROOT / "cache" / "private"
+    cache = ROOT / "cache" / ("private" if private else "launcher")
+    if private:
+        env.update(HF_TOKEN_PATH=str(cache / "no-auth" / "token"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
+    # Gradio checks its own loopback URL. Keep any user-defined proxy exclusions too.
+    bypass = env.pop("no_proxy", "") or env.get("NO_PROXY", "")
     env.update(VIRTUAL_ENV=str(scripts.parent), CUDA_HOME=cuda, BACKEND="cuda", TRELLIS_ROCM_ROOT=str(ROOT),
                PATH=os.pathsep.join([str(scripts), str(Path(cuda) / "bin"), env.get("PATH", "")]),
                PYTHONPATH=os.pathsep.join(map(str, paths)), PYTHONUTF8="1", PYTHONNOUSERSITE="1",
                SPARSE_CONV_BACKEND="flex_gemm", TRELLIS_SDPA_CHUNK_ELEMS="1099511627776",
                PYTORCH_CUDA_ALLOC_CONF="garbage_collection_threshold:0.8,max_split_size_mb:256",
                TORCHINDUCTOR_CACHE_DIR=str(cache / "inductor"),
-               TRITON_CACHE_DIR=str(ROOT / "cache" / "triton"), TRELLIS_PRIVATE="1",
+               TRITON_CACHE_DIR=str(ROOT / "cache" / "triton"),
+               TRELLIS_LAUNCHER="1", TRELLIS_PRIVATE="1" if private else "0",
                GRADIO_TEMP_DIR=str(cache / "gradio"), GRADIO_ANALYTICS_ENABLED="False", GRADIO_SHARE="False",
-               HF_TOKEN_PATH=str(cache / "no-auth" / "token"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
                HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
-               NO_PROXY="localhost,127.0.0.1")
+               NO_PROXY="localhost,127.0.0.1" + ("," + bypass if bypass else ""))
     if os.environ.get("TRELLIS_NO_BROWSER") == "1":
         env["TRELLIS_NO_BROWSER"] = "1"
     return env
 
 
+def console_line(line):
+    """Shorten the two expected upstream banners only. Keep unexpected import failures visible."""
+    if line.rstrip() == ("[ATTENTION] Using backend: sdpa (auto: flash_attn not importable "
+                         "(ModuleNotFoundError: No module named 'flash_attn'))"):
+        return "Attention    PyTorch SDPA\n"
+    if line.rstrip() == "[SPARSE] Conv backend: flex_gemm; Attention backend: sdpa":
+        return "Sparse       FlexGEMM / SDPA\n"
+    return line
+
+
+def main():
+    private = sys.argv[1:] == ["--private"]
+    sys.stdout.reconfigure(errors="backslashreplace")
+    print("TRELLIS.2 Consumer", flush=True)
+    print("Starting local interface...", flush=True)
+    command = [sys.executable, "-s", "-B", "-u", str(ROOT / "app.py")]
+    # Leave stderr attached to the console for warnings and tracebacks.
+    with subprocess.Popen(command, env=launcher_environment(private=private), cwd=ROOT,
+                          stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as child:
+        for line in child.stdout:
+            print(console_line(line), end="", flush=True)
+        return child.wait()
+
+
 if __name__ == "__main__":
     try:
-        sys.exit(subprocess.call([sys.executable, "-s", "-B", "-u", str(ROOT / "app.py")],
-                                 env=private_environment(), cwd=ROOT))
+        sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(0)

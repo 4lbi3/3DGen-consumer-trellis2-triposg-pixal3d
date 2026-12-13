@@ -41,6 +41,7 @@ CSS = """
 .stats th, .stats td { white-space: nowrap; word-break: normal; overflow-wrap: normal; }
 """
 PRIVATE = os.environ.get("TRELLIS_PRIVATE") == "1"
+LAUNCHER = os.environ.get("TRELLIS_LAUNCHER") == "1"
 THUMBS = ROOT / "cache" / ("private/thumbnails" if PRIVATE else "thumbnails")
 PIPELINE_HELP = {                              # every TRELLIS.2 pipeline type, in the order of the menu
     "512": "512 — fastest (a few minutes)",
@@ -302,8 +303,8 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
 
 
 # The Gradio template includes external preconnects and a CDN script even with analytics off.
-# Keep the private UI on this origin. Gradio needs inline code and the 3D viewer uses blob workers.
-async def private_headers(request, call_next):
+# Keep the launcher UI on this origin. Gradio needs inline code and the 3D viewer uses blob workers.
+async def local_headers(request, call_next):
     response = await call_next(request)
     response.headers["Content-Security-Policy"] = (
         "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
@@ -332,16 +333,27 @@ def main():
                     help="attention backend (default: ATTN_BACKEND, else auto = flash_attn on CUDA when installed)")
     args = ap.parse_args()
     launch_options = {}
-    if PRIVATE:
+    if LAUNCHER or PRIVATE:
+        import warnings
+        from starlette.exceptions import StarletteDeprecationWarning
         from starlette.middleware import Middleware
         from starlette.middleware.base import BaseHTTPMiddleware
-        launch_options["app_kwargs"] = {"middleware": [Middleware(BaseHTTPMiddleware, dispatch=private_headers)]}
+
+        # Gradio 6.15 builds this status map even for successful requests.
+        warnings.filterwarnings("ignore", category=StarletteDeprecationWarning, module=r"^gradio\.routes$",
+                                message=r"^'HTTP_422_UNPROCESSABLE_ENTITY' is deprecated\. "
+                                        r"Use 'HTTP_422_UNPROCESSABLE_CONTENT' instead\.$")
+        launch_options["app_kwargs"] = {"middleware": [Middleware(BaseHTTPMiddleware, dispatch=local_headers)]}
         args.host, args.port = "127.0.0.1", 7862
-        private_dir = ROOT / "outputs" / "private"
-        args.outputs = str(private_dir / "app")
-        args.staged_outputs = str(private_dir / "staged")
+        folder = ROOT / "outputs"
+        if PRIVATE:
+            folder /= "private"
+        args.outputs = str(folder / "app")
+        args.staged_outputs = str(folder / "staged")
+        # Never include the private history in the standard launcher's gallery or allowed paths.
         args.gallery = [args.outputs, args.staged_outputs]
-        launch_options.update(share=False, inbrowser=os.environ.get("TRELLIS_NO_BROWSER") != "1",
+        launch_options.update(share=False, quiet=True, prevent_thread_lock=True,
+                              inbrowser=os.environ.get("TRELLIS_NO_BROWSER") != "1",
                               theme=gr.themes.Default(font=["Arial", "sans-serif"], font_mono=["monospace"]))
     if args.attn is not None:
         os.environ["ATTN_BACKEND"] = os.environ["SPARSE_ATTN_BACKEND"] = args.attn
@@ -357,9 +369,18 @@ def main():
     t0 = time.time()
     from stages.registry import gpu_visible
     gpu, why = gpu_visible()
+    if launch_options:
+        if gpu:
+            import torch
+            device = torch.cuda.get_device_properties(0)
+            print(f"GPU          {device.name} ({device.total_memory / 2**30:.1f} GiB)")
+        print("Downloads    " + ("Disabled (private mode)" if PRIVATE else "On request, after confirmation"))
     if pipelines and gpu:
         engine = Engine(pipelines=pipelines, stream=not args.no_stream, verbose=False)
-        print(f"Engine ready in {time.time() - t0:.1f} s · pipelines {pipelines} · models {sorted(engine.pipe.models)}")
+        if launch_options:
+            print("Pipelines    " + ", ".join(pipelines))
+        else:
+            print(f"Engine ready in {time.time() - t0:.1f} s · pipelines {pipelines} · models {sorted(engine.pipe.models)}")
     else:
         engine = None
         os.environ.setdefault("HF_HUB_OFFLINE", "1")      # as Engine does: only a download by the user goes online
@@ -379,6 +400,11 @@ def main():
                 css=CSS + downloads_ui.CSS + staged_ui.CSS + history_ui.CSS,
                 allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs],
                 **launch_options)
+    if launch_options:
+        # Announce readiness only after Gradio binds the port and checks the local URL.
+        print(f"\nReady in {time.time() - t0:.1f} s  |  {demo.local_url}  |  Local access only")
+        print("Press Ctrl+C to stop.")
+        demo.block_thread()
 
 
 if __name__ == "__main__":

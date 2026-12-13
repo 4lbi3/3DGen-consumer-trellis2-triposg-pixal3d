@@ -10,8 +10,14 @@ if not exist "!VENV!\Scripts\python.exe" (
     popd
     exit /b 1
 )
-echo Starting TRELLIS.2 in private mode. Press Ctrl+C to stop.
-"!VENV!\Scripts\python.exe" -I -S -B launcher_env.py
+set "MODE="
+if /i "%~1"=="--private" set "MODE=--private"
+if not "%~1"=="" if not defined MODE (
+    echo Usage: run_windows.bat [--private]
+    popd
+    exit /b 2
+)
+"!VENV!\Scripts\python.exe" -I -S -B launcher_env.py !MODE!
 set "RC=!errorlevel!"
 if not "!RC!"=="0" pause
 popd
